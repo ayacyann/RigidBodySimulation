@@ -18,6 +18,7 @@ from .ik import (
 )
 from .chain import (
     AYARBS_OT_build_chain,
+    AYARBS_OT_apply_collision_layers,
     AYARBS_OT_reset_body_positions,
     AYARBS_OT_optimize_baked_preview,
     AYARBS_OT_create_damped_follow,
@@ -34,12 +35,31 @@ from .colliders import (
     AYARBS_OT_remove_colliders,
     AYARBS_OT_remove_colliders_selected,
 )
+from .bake import (
+    AYARBS_OT_bake_rigid_body_cache,
+    AYARBS_OT_delete_bake,
+    AYARBS_OT_estimate_bake_cache,
+)
+from .frames import (
+    AYARBS_OT_bake_to_frames,
+    AYARBS_OT_stop_frames_bake,
+    AYARBS_OT_delete_frames_bake,
+)
 from .rotation_transfer import (
     AYARBS_OT_add_rotation_transfer,
     AYARBS_OT_remove_rotation_transfer,
     AYARBS_OT_remove_all_rotation_transfer,
 )
-from .panel import AYARBS_PT_panel
+from .panel import (
+    AYARBS_PT_panel,
+    AYARBS_PT_bake,
+    AYARBS_PT_chain,
+    AYARBS_PT_damped_follow,
+    AYARBS_PT_ik,
+    AYARBS_PT_colliders,
+    AYARBS_PT_rotation_transfer,
+    AYARBS_PT_remove_all,
+)
 
 
 CLASSES = (
@@ -47,6 +67,7 @@ CLASSES = (
     AYARBS_Settings,
     AYARBS_OT_create_ik_chain,
     AYARBS_OT_build_chain,
+    AYARBS_OT_apply_collision_layers,
     AYARBS_OT_reset_body_positions,
     AYARBS_OT_optimize_baked_preview,
     AYARBS_OT_create_damped_follow,
@@ -57,6 +78,12 @@ CLASSES = (
     AYARBS_OT_add_colliders,
     AYARBS_OT_toggle_colliders,
     AYARBS_OT_toggle_body_proxies,
+    AYARBS_OT_bake_rigid_body_cache,
+    AYARBS_OT_estimate_bake_cache,
+    AYARBS_OT_delete_bake,
+    AYARBS_OT_bake_to_frames,
+    AYARBS_OT_stop_frames_bake,
+    AYARBS_OT_delete_frames_bake,
     AYARBS_OT_add_rotation_transfer,
     AYARBS_OT_remove_rotation_transfer,
     AYARBS_OT_remove_all_rotation_transfer,
@@ -66,6 +93,13 @@ CLASSES = (
     AYARBS_OT_remove_ik,
     AYARBS_OT_remove_ik_selected,
     AYARBS_PT_panel,
+    AYARBS_PT_bake,
+    AYARBS_PT_chain,
+    AYARBS_PT_damped_follow,
+    AYARBS_PT_ik,
+    AYARBS_PT_colliders,
+    AYARBS_PT_rotation_transfer,
+    AYARBS_PT_remove_all,
 )
 
 

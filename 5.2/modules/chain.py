@@ -5,9 +5,76 @@ _MULTI_BUILD_DISPATCH = False
 _BUILD_CHAIN_OVERRIDE = None
 
 
+class AYARBS_OT_apply_collision_layers(bpy.types.Operator):
+    """Give an existing armature the collision layers selected on the panel."""
+
+    bl_idname = "rbs.apply_collision_layers"
+    bl_label = "应用碰撞层到选中骨骼"
+    bl_description = (
+        "把面板上勾选的碰撞层应用到选中的骨骼：刚体代理按选中骨骼向下包含其全部"
+        "子骨骼（选链的根骨骼即整条链），被动碰撞体只设置被选中骨骼自己的；"
+        "不必再逐个代理到刚体属性里手动设置碰撞层"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        obj = getattr(context, "object", None)
+        return obj is not None and obj.type == "ARMATURE"
+
+    def execute(self, context):
+        arm = context.object
+        settings = getattr(context.scene, "rbs_settings", None)
+        layers = _collision_layers_from_settings(settings)
+        bone_names = _selected_bone_names(context, arm)
+        if not bone_names:
+            self.report(
+                {"WARNING"},
+                "请先在姿态模式下选择骨骼（可多选）：选刚体链的根骨骼会设置整条链的"
+                "刚体代理，碰撞体只设置被选中骨骼自己的",
+            )
+            return {"CANCELLED"}
+        # Proxies follow the selection downwards, so selecting a chain's root sets
+        # every descendant proxy; colliders are set for the selected bones only.
+        proxies = _proxies_for_bone_set(
+            arm, _descendant_bone_names(arm, bone_names), frozenset({"BODY"})
+        )
+        colliders = _proxies_for_bone_set(arm, bone_names, frozenset({"COLLIDER"}))
+        proxy_count = _apply_layers_to_objects(proxies, layers)
+        collider_count = _apply_layers_to_objects(colliders, layers)
+        if not proxy_count and not collider_count:
+            self.report(
+                {"WARNING"},
+                "选中的骨骼没有刚体代理或碰撞体（代理包含其子骨骼，碰撞体只算选中骨骼）",
+            )
+            return {"CANCELLED"}
+        message = (
+            f"已把碰撞层 {_collision_layer_summary(layers)} 应用到 "
+            f"{proxy_count} 个刚体代理（选中骨骼及其子骨骼）与 "
+            f"{collider_count} 个碰撞体（仅选中骨骼）"
+        )
+        union = _proxy_layer_union(arm.name)
+        overlap = any(layers[index] and union[index] for index in range(len(layers)))
+        if collider_count and not overlap:
+            # Both sides must share a layer or the collider silently stops blocking
+            # the chain, which is easy to do by accident with a manual selection.
+            self.report(
+                {"WARNING"},
+                message + "；注意：该层与刚体代理使用的层没有交集，这些碰撞体将不再阻挡代理",
+            )
+        else:
+            self.report({"INFO"}, message)
+        return {"FINISHED"}
+
+
 class AYARBS_OT_build_chain(bpy.types.Operator):
     bl_idname = "rbs.build_chain"
     bl_label = "生成选中骨骼链刚体"
+    bl_description = (
+        "以选中的骨骼作为根向下创建刚体链：插件不再向上查找链条根部，"
+        "因此刚体链可以从任意一根骨骼开始，阻尼跟随也不必落在最根部。"
+        "选择多个孤岛时，每个孤岛只能选一根骨骼，且各孤岛不能位于同一条骨骼链上"
+    )
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -24,20 +91,26 @@ class AYARBS_OT_build_chain(bpy.types.Operator):
         arm = context.object
         active_before = context.active_pose_bone
         selected_before = list(context.selected_pose_bones or [])
-        plans = _selected_chain_plans(arm, active_before, selected_before)
+        plans, reason = _selected_chain_plans(arm, active_before, selected_before)
         if not plans:
             self.report(
                 {"WARNING"},
-                "请选中根骨骼及其子骨骼，或选择多个根/子骨骼以自动创建多条刚体链",
+                reason
+                or "请选择作为根的骨骼：活动骨骼会成为它所在孤岛的根，刚体从该骨骼向下创建",
             )
             return {"CANCELLED"}
 
         # The original single-chain mode remains byte-for-byte compatible:
-        # active bone is the root and the selection is exactly that chain.
+        # active bone is the root and the selection is exactly that chain.  That
+        # mode needs at least one *selected* descendant; a selection without one
+        # goes through the plan path instead, which is what lets a single
+        # selected bone grow a chain downwards from itself.
+        legacy_chain = _selected_chain(arm, active_before)
         legacy_names = {active_before.name}
-        legacy_names.update(pb.name for pb in _selected_chain(arm, active_before))
+        legacy_names.update(pb.name for pb in legacy_chain)
         is_legacy = (
             not _MULTI_BUILD_DISPATCH
+            and bool(legacy_chain)
             and len(plans) == 1
             and plans[0][0].name == active_before.name
             and {pb.name for pb in selected_before} == legacy_names
@@ -89,7 +162,10 @@ class AYARBS_OT_build_chain(bpy.types.Operator):
         else:
             chain = _selected_chain(arm, root_bone)
         if not chain:
-            self.report({"WARNING"}, "请选中根骨骼及其子骨骼；活动骨骼作为根骨骼且不添加刚体")
+            self.report(
+                {"WARNING"},
+                "选中的根骨骼没有子骨骼：请改选链条中靠上的骨骼作为根，刚体会从它向下创建",
+            )
             return {"CANCELLED"}
         settings = context.scene.rbs_settings
         chain_id = _chain_id(arm, root_bone, chain)
@@ -118,8 +194,10 @@ class AYARBS_OT_build_chain(bpy.types.Operator):
         bpy.ops.object.mode_set(mode="OBJECT")
         _remove_constraint_rigid_bodies()
         _remove_chain_for_build(arm, chain, root_bone)
-        # Normalize proxies from older builds as well, so adding a new chain
-        # cannot leave this armature split across per-bone collision layers.
+        # Normalize proxies from older builds as well, so adding a new chain cannot
+        # leave this armature's proxies untagged.  Existing proxies keep their own
+        # layers: the panel selection applies to the chain being created, which is
+        # what lets two chains sit on different layers and ignore each other.
         _normalize_body_collision_masks(arm.name)
         root_coll, body_coll, _collider_coll = physics_collections()
         anchor = _make_anchor(arm, root_bone, body_coll, initial_anchor_matrix)
@@ -130,12 +208,13 @@ class AYARBS_OT_build_chain(bpy.types.Operator):
         existing_ik_bones = _generated_ik_chain_bones(arm)
         bodies = []
         driver_targets = []
+        chain_layers = _collision_layers_from_settings(settings)
         for index, pb in enumerate(chain):
-            # All dynamic bodies share Blender's normal collision mask.  The
-            # linked rigid-body constraints disable neighbor collisions, while
-            # the configured body length keeps the remaining chain segments
-            # from overlapping without consuming collision layers.
-            mask = RBS_COLLISION_BITS
+            # Dynamic bodies use the layers selected on the panel (the last layer
+            # by default).  The linked rigid-body constraints disable neighbor
+            # collisions, while the configured body length keeps the remaining
+            # chain segments from overlapping.
+            mask = chain_layers
             body = _make_body_proxy(
                 arm, pb, settings.chain_radius, settings.body_length_scale, body_coll, mask,
                 settings.mass, settings.linear_damping, settings.angular_damping,
@@ -220,13 +299,18 @@ class AYARBS_OT_build_chain(bpy.types.Operator):
         arm.select_set(True)
         bpy.ops.object.mode_set(mode="POSE")
         arm.data.bones.active = arm.data.bones.get(root_bone.name)
-        for body in bodies:
-            # Hold the chain at the current pose until the first parent/pose
-            # update has been consumed. The frame handler releases it after
-            # leaving the build frame; this prevents a same-frame Center/Spine
-            # edit from being ignored by Bullet.
-            if not body.get("rbs_overlap_adjusted"):
-                body.rigid_body.kinematic = True
+        # Constraint helpers must never keep a stray rigid body: Blender's
+        # constraint_add operator can leave one behind, and a dynamic helper
+        # would enter the collision world and fight the chain it belongs to.
+        _remove_nonphysics_rigid_bodies()
+        # The new chain may sit on layers that no existing collider covers, so the
+        # obstacles of this armature are re-synced to every layer the proxies use.
+        _sync_collider_layers(arm.name)
+        # The chain is held on "Animated" only *while* it is being assembled.
+        # It has to leave this operator dynamic: a body left Animated is baked
+        # as a static input, so the baked cache comes out frozen.  Passive
+        # colliders, the anchor and the limit targets keep the flag on.
+        _normalize_rigid_body_animation(arm.name)
         bpy.context.view_layer.update()
         self.report({"INFO"}, f"已生成 {len(chain)} 个动态刚体；根骨骼 {root_bone.name} 保持动画跟随")
         return {"FINISHED"}
@@ -327,12 +411,33 @@ class AYARBS_OT_reset_body_positions(bpy.types.Operator):
             anchor["rbs_initial_follow_pending"] = True
             anchor["rbs_initial_follow_frame"] = frame
 
-        _rebuild_follow_object_cache()
+        # A complete reset also re-syncs the imperative follow state: the root
+        # anchors, the root follow targets and the static IK helpers are moved by
+        # callbacks rather than by parenting, so refreshing them here means a
+        # bake started right after a reset uses the same positions normal
+        # playback would show.
+        _update_dynamic_root_anchors()
+        _update_root_follow_targets()
+        _update_static_ik_helpers(scene, None)
+        # Resetting must not leave the proxies on "Animated": only the passive
+        # colliders and the internal anchor/limit targets are driven from outside
+        # the solver, so only they keep the flag.  Applying the new transforms
+        # above may hold the bodies animated, so the flag is re-checked here.
+        released, reasserted = _normalize_rigid_body_animation(arm.name)
         bpy.context.view_layer.update()
         for constraint, was_muted in muted:
             constraint.mute = was_muted
         bpy.context.view_layer.update()
-        self.report({"INFO"}, f"已将 {len(bodies)} 个刚体代理重置到对应骨骼中心")
+        message = (
+            f"已将 {len(bodies)} 个刚体代理重置到对应骨骼中心"
+            "（含跟随状态与动画选项）"
+        )
+        if released or reasserted:
+            message += (
+                f"（动画选项：{released} 个刚体代理已关闭，"
+                f"{reasserted} 个被动刚体已确保勾选）"
+            )
+        self.report({"INFO"}, message)
         return {"FINISHED"}
 
 

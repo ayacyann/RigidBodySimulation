@@ -4,6 +4,8 @@ from .core import *
 from .properties import *
 from .ik import *
 from .chain import *
+from .bake import *
+from .frames import *
 from .colliders import *
 from .rotation_transfer import *
 from .panel import *

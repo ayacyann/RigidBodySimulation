@@ -1,10 +1,142 @@
 # Rigid Body Simulation
 
-> Blender bone-physics helper add-on · **v1.1.3**
+> Blender bone-physics helper add-on · **v1.1.4**
 >
 > Turn bone chains into editable rigid-body simulations, with batch chain creation, bone colliders, IK binding, damped follow, and local rotation transfer.
 
 ![Bone rigid-body simulation](images/所有刚体链的模拟效果.gif)
+
+
+
+## ⚠️ Note on the 4.2 build
+
+> Testing was carried out on **Blender 5.2**. The **`4.2` build has not been tested in
+> practice** (both builds share the same code and differ only in adaptation details).
+> If you hit errors or odd behaviour on Blender 4.2, please report them and I will adapt the
+> build as soon as possible.
+
+## What v1.1.4 adds
+
+### New: Bake to Frames (turn the simulation into exportable animation)
+
+The simulation is written onto **bone keyframes** and the constraints on those bones that read
+the proxies are **muted**; constraints evaluate after F-curves, so leaving them active would
+override the keys. The motion is then driven purely by animation and plays and exports like any
+other animation.
+
+- Bake the point cache first: a live simulation is not reproducible between two separate runs,
+  while a baked cache is.
+- Sampling and writing (0-70% / 70-100%) are both chunked, so the interface stays responsive,
+  the current frame advances, the sidebar shows progress and the job can be **stopped at any
+  time**. Stopping withdraws what was already written and restores the muted constraints, so no
+  half-finished result is left behind.
+- Long bakes no longer stall: keys are written by rebuilding the fcurves in bulk (linear cost;
+  measured 357k keys in ~2.5 s for 170 bones x 300 frames and 1.19M keys in ~8.3 s for x 1000
+  frames), and each tick handles a single bone.
+- **Delete Keyframes** removes exactly those channels and restores the constraints, so the whole
+  operation is reversible.
+
+### Baking and the time estimate
+
+- The top of the panel gathers the cache status, **Bake / Delete Bake**, **Estimate (probe 5-10
+  frames)**, the frame range, the two solver settings, and the **proxy/collider visibility
+  toggles** plus **Reset Body Positions**.
+- The **estimate** reports frames per second, total time and the finishing clock time, in the
+  sidebar, the report line and the console.
+- **Every bake frees the old cache first** (including each probe slice), so a bake always
+  simulates from scratch and never reads stale results. This also fixed two problems: a bake
+  that finished instantly after a delete, and an estimate that always read 0.
+- **There is no frame-count limit**; above 300 frames a single duration notice appears.
+
+### Collision layers
+
+- The "Bone Chain Rigid Bodies" section offers a Blender-style **2 x 10** layer grid (multi-select,
+  last layer by default).
+- It decides **proxy-to-proxy** collisions only, and **colliders always cover the union of every
+  layer the proxies use**, so they can never fail to block the chain.
+- **Apply to Selected**: proxies take the selection **plus all their descendants** (selecting a
+  chain root covers the whole chain), while **colliders only take the selected bones' own**. A
+  warning appears when the chosen layers do not intersect the proxies' layers.
+
+### Creation speed
+
+- Initial-overlap separation now precomputes profiles, rejects early and evaluates once (about
+  10x faster on that function).
+- Adding colliders no longer evaluates the whole scene once per collider; measured on the same
+  scene the median dropped from 3.075 s to 2.317 s, and chain creation from 6.078 s to 5.118 s.
+- Applying collision layers and deleting colliders use indexes and multi-selection instead of
+  scanning the whole scene per bone.
+
+### Interaction and other fixes
+
+- The sidebar is split into **collapsible sections**, matching MMD Tools' interaction.
+- Fixed an error on Blender 5.2 where `WorkSpace.status_text_clear` does not exist (now uses
+  `status_text_set(None)`).
+- Background or window-less environments fall back to the synchronous bake.
+- The load-time normalisation no longer overwrites collision layers you have set.
+
+## Usage
+
+### 1. Rigid-body cache bake
+
+1. Select the armature and set **Start / End Frame** — the cache's own range, the same data
+   Blender's own panel shows. Adjust **Substeps** and **Solver Iterations** if needed.
+2. To learn the duration first, press **Estimate (probe 5-10 frames)**: it bakes 5-10 frames,
+   measures the speed and writes "frames per second, total time, finishing clock time" into the
+   sidebar (also the report line and the console). Changing the range asks for a fresh estimate.
+3. Press **Bake**. It runs synchronously on the add-on's own main thread, so **following stays
+   correct**; the price is an unresponsive interface, with **per-frame progress printed to the
+   system console** (Window > Toggle System Console). Ranges above 300 frames get a duration
+   notice first.
+4. **Delete Bake** clears the result. Every bake frees the old cache first, so it always
+   simulates from scratch.
+5. Before baking you can inspect the proxies with **Show/Hide Proxies** and **Show/Hide
+   Colliders**, and use **Reset Body Positions** to re-seat them on their bones and restore the
+   follow state.
+
+### 2. Bake to Frames
+
+1. **Bake the cache first** — a frozen cache is what makes the result reproducible.
+2. Press **Bake to Frames**: the progress bar and the current frame advance through both phases
+   while the interface stays responsive.
+3. Give up at any point with **Stop Bake to Frames**: it withdraws what was written and leaves no
+   half result.
+4. When it finishes, every baked bone carries keyframes and the proxy-reading constraints are
+   muted, so the motion is pure animation and exports normally.
+5. To hand the chain back to the physics, press **Delete Keyframes**: it removes those keys and
+   un-mutes the constraints.
+
+### 3. Collision layers
+
+- A **2 x 10** grid; click a cell to tick or untick it (multi-select, last layer by default).
+- It affects **proxy-to-proxy** collisions only; **colliders automatically cover every layer the
+  proxies use**, so a collider can never fail to block the chain.
+- New chains use the current selection; to change an existing chain, use the button in the next
+  section.
+
+### 4. Apply to Selected
+
+- **Proxies**: the selected bones **and all their descendants** (selecting a chain root covers the
+  whole chain).
+- **Colliders**: only the colliders of the selected bones themselves.
+- If the chosen layers do not intersect the proxies' layers the panel warns you, because the
+  colliders would stop working.
+
+### 5. Bone colliders
+
+- **Add Colliders** creates passive colliders for the selected bones; a bone's existing collider
+  is **replaced** first, so each bone keeps exactly one.
+- Shape and radius come from the panel's **Collider Shape** and **Collider Radius** — change those
+  before pressing to create a different kind.
+- **Delete Selected Bone Colliders** accepts a multi-selection and removes them all at once.
+
+### 6. Troubleshooting
+
+- **The interface freezes while baking**: inherent to the synchronous bake. Watch the system
+  console for per-frame progress, or use **Estimate** first to judge the duration.
+- **Bake to Frames takes a while**: baking the point cache first makes it much faster; the writing
+  phase handles one bone per tick and can be stopped at any time.
+- **Undoing Bake to Frames**: use **Delete Keyframes**.
 
 ## Features
 

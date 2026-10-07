@@ -10,11 +10,14 @@ import bpy
 from bpy.app.handlers import persistent
 from mathutils import Matrix, Quaternion, Vector
 from math import pi, sin, cos
+import threading
 from bpy.props import (
     BoolProperty,
+    BoolVectorProperty,
     CollectionProperty,
     EnumProperty,
     FloatProperty,
+    IntProperty,
     PointerProperty,
     StringProperty,
 )
@@ -23,7 +26,10 @@ from bpy.props import (
 bl_info = {
     "name": "Rigid Body Simulation",
     "author": "ayacyann",
-    "version": (1, 1, 3),
+    # Keep in sync with blender_manifest.toml: ``from .modules import *`` in
+    # __init__.py re-exports this dict, so this is the version Blender reads
+    # for a legacy add-on install.
+    "version": (1, 1, 4),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > Rigid Body Simulation",
     "description": "Create rigid-body simulation proxies for selected pose bones",
@@ -61,6 +67,19 @@ RBS_COLLISION_BITS = tuple(index == RBS_COLLISION_BIT for index in range(MAX_COL
 ALL_BITS = tuple(True for _ in range(MAX_COLLISION_BITS))
 NO_BITS = tuple(False for _ in range(MAX_COLLISION_BITS))
 BODY_PROXY_KINDS = frozenset({"BODY"})
+# Only body proxies are allowed to stay dynamic.  Every other generated object
+# (anchor, colliders, limit targets, constraint pivots, IK shapes) is driven by a
+# bone or by the add-on, so its "Animated" flag (``rigid_body.kinematic``) must be
+# on.  A body proxy left Animated is baked as a static input, which makes the
+# baked cache look frozen; a helper left dynamic would enter the collision world
+# and fight the chain it belongs to.
+# Set while this add-on performs a rigid-body cache bake itself.  Blender's own
+# bake button is covered by ``point_cache.is_baking``; this flag additionally
+# covers the window before and after the bake operator runs.
+_BAKE_SUSPENDED = False
+# Set while a bake runs off the pre-sampled follower keyframes: the imperative
+# follow path must then stay out of the way so it cannot fight the animation.
+_BAKE_FOLLOW_KEYS_ACTIVE = False
 _UPDATING_STATIC_IK = False
 _UPDATING_INITIAL_FOLLOW = False
 _UPDATING_DYNAMIC_ROOT_ANCHORS = False
@@ -130,6 +149,8 @@ _PROPERTY_TOOLTIPS = {
     "Show Body Proxies": "显示刚体代理：显示或隐藏刚体代理，隐藏只影响视图，物理仍然生效。",
     "Toggle Bone Colliders": "显示或隐藏骨骼碰撞体代理。隐藏只影响视图，物理模拟仍然生效。",
     "Toggle Body Proxies": "显示或隐藏当前骨架的刚体代理。隐藏只影响视图，物理模拟仍然生效。",
+    "Rigid Body World substeps per frame: higher values stabilise fast motion and small colliders, and lengthen the bake": "每帧步数：刚体世界每帧的模拟步数。数值越高，快速运动和细小碰撞体越稳定，但烘焙更慢。",
+    "Rigid Body World solver iterations: higher values improve contact accuracy, and lengthen the bake": "求解器迭代次数：刚体世界的接触求解迭代次数。数值越高接触越精确，但烘焙更慢。",
 }
 
 _PROPERTY_TOOLTIP_TRANSLATIONS = {
@@ -412,15 +433,8 @@ def _remove_nonphysics_rigid_bodies():
     """
     restore_mode = None
     active_object = bpy.context.view_layer.objects.active
-    if getattr(bpy.context, "mode", "OBJECT") != "OBJECT":
-        try:
-            if active_object is not None and active_object.type == "ARMATURE":
-                restore_mode = active_object.mode
-                bpy.ops.object.mode_set(mode="OBJECT")
-            else:
-                return 0
-        except (RuntimeError, TypeError):
-            return 0
+    # Find the candidates first: reading rigid-body components and collections
+    # works in any mode, so an empty pass must not pay for two mode switches.
     ik_collection = bpy.data.collections.get(IK_COLLECTION)
     ik_objects = set(ik_collection.all_objects) if ik_collection is not None else set()
     candidates = []
@@ -433,13 +447,16 @@ def _remove_nonphysics_rigid_bodies():
         if generated_helper or in_ik_controls:
             candidates.append(obj)
     if not candidates:
-        if restore_mode is not None and active_object is not None:
-            try:
-                bpy.ops.object.mode_set(mode=restore_mode)
-            except (RuntimeError, TypeError):
-                pass
         return 0
-
+    if getattr(bpy.context, "mode", "OBJECT") != "OBJECT":
+        try:
+            if active_object is not None and active_object.type == "ARMATURE":
+                restore_mode = active_object.mode
+                bpy.ops.object.mode_set(mode="OBJECT")
+            else:
+                return 0
+        except (RuntimeError, TypeError):
+            return 0
     active = bpy.context.view_layer.objects.active
     selected_names = [obj.name for obj in bpy.context.selected_objects]
     removed = 0
@@ -503,6 +520,76 @@ def _set_mask(rb, mask):
         rb.collision_collections[i] = bool(value)
 
 
+def _rigid_body_is_animated(obj):
+    """Read the *Animated* checkbox (``rigid_body.kinematic``) of one object.
+
+    Returns ``None`` for objects that are not rigid bodies at all.
+    """
+    rigid_body = getattr(obj, "rigid_body", None)
+    if rigid_body is None:
+        return None
+    return bool(getattr(rigid_body, "kinematic", False))
+
+
+def _set_rigid_body_animated(obj, animated):
+    """Write the *Animated* checkbox, and report whether it actually changed."""
+    rigid_body = getattr(obj, "rigid_body", None)
+    if rigid_body is None:
+        return False
+    if bool(rigid_body.kinematic) == bool(animated):
+        return False
+    rigid_body.kinematic = bool(animated)
+    return True
+
+
+def _normalize_rigid_body_animation(armature_name=None):
+    """Keep the *Animated* flag correct on every generated rigid body.
+
+    Only body proxies are dynamic.  Every other generated object -- passive
+    colliders, the root anchor, the limit targets and the constraint pivots -- is
+    driven by a bone or by the add-on, so it must stay Animated:
+
+    * a body proxy left Animated is baked as a static input, so the baked cache
+      comes out frozen;
+    * a helper left dynamic would be simulated and fight the chain it belongs to
+      (Blender can re-attach a rigid body to a constraint owner after the world
+      evaluates, so this is re-asserted rather than assumed).
+
+    Returns ``(bodies_released, helpers_reasserted)``.
+    """
+    bodies_released = 0
+    helpers_reasserted = 0
+    bookkeeping_cleared = False
+    for obj in bpy.data.objects:
+        if not obj.get("rbs_generated"):
+            continue
+        if armature_name and obj.get("rbs_armature") != armature_name:
+            continue
+        kind = obj.get("rbs_kind")
+        if kind == "BODY":
+            if _set_rigid_body_animated(obj, False):
+                bodies_released += 1
+            # The one-frame hand-off bookkeeping must go too, otherwise the
+            # depsgraph handler would turn the flag back on while rebasing.
+            for key in (
+                "rbs_initial_follow_pending",
+                "rbs_initial_follow_frame",
+                "rbs_overlap_adjusted",
+                "rbs_release_frame",
+            ):
+                if key in obj:
+                    try:
+                        del obj[key]
+                        bookkeeping_cleared = True
+                    except KeyError:
+                        pass
+        elif _set_rigid_body_animated(obj, True):
+            helpers_reasserted += 1
+    if bodies_released or bookkeeping_cleared:
+        _rebuild_follow_object_cache()
+    return bodies_released, helpers_reasserted
+
+
 def _configure_collision_contact(rb, radius):
     """Keep small generated proxies from tunneling through passive colliders.
 
@@ -544,7 +631,7 @@ def _configure_rigidbody_world_contact():
         pass
 
 
-def _refresh_rigidbody_collision_shape(obj, shape):
+def _refresh_rigidbody_collision_shape(obj, shape, update=True):
     """Rebuild a collider shape after its final parent/world matrix is set.
 
     Blender creates the Bullet shape lazily.  When a passive collider is
@@ -553,6 +640,10 @@ def _refresh_rigidbody_collision_shape(obj, shape):
     the final bone transform.  Cycling through a different shape forces
     Blender to rebuild the Bullet proxy from the evaluated object dimensions.
     The requested shape is restored before the object is used by the world.
+
+    ``update=False`` skips the dependency-graph flush so a caller creating many
+    colliders can evaluate once at the end; a full-scene evaluation per collider
+    is what made adding colliders slower the more objects a scene already had.
     """
     rb = getattr(obj, "rigid_body", None)
     if rb is None:
@@ -571,29 +662,160 @@ def _refresh_rigidbody_collision_shape(obj, shape):
         # the requested API value and is safe to retry after the depsgraph
         # update below.
         rb.collision_shape = target
-    bpy.context.view_layer.update()
+    if update:
+        bpy.context.view_layer.update()
 
 
-def _normalize_body_collision_masks(armature_name=None):
-    """Use one shared collision mask for generated dynamic bodies.
+def _collision_layers_from_settings(settings=None):
+    """Blender collision layers selected in the panel.
 
-    Older versions assigned one of Blender's 20 collision layers to each
-    bone.  That made long rigs and multiple chains consume the finite layer
-    budget.  Generated bodies and colliders now use a dedicated RBS collection; self-collision
-    for linked neighbors is handled by their rigid-body constraints and the
-    configured body length.
+    The last layer (``RBS_COLLISION_BITS``) is the default so generated chains keep
+    behaving exactly as earlier releases, and several layers may be selected so two
+    characters' chains can be kept out of each other's way.
     """
+    if settings is None:
+        settings = getattr(_current_scene(), "rbs_settings", None)
+    layers = getattr(settings, "chain_collision_layers", None)
+    if layers is None or not any(bool(value) for value in layers):
+        return RBS_COLLISION_BITS
+    return tuple(bool(value) for value in layers)
+
+
+def _collision_layer_summary(layers=None):
+    """1-based list of the active layers, for panels and reports."""
+    if layers is None:
+        layers = _collision_layers_from_settings()
+    numbers = [str(index + 1) for index, enabled in enumerate(layers) if enabled]
+    return ", ".join(numbers) if numbers else str(RBS_COLLISION_BIT + 1)
+
+
+def _proxy_layer_union(armature_name=None):
+    """Union of the collision layers currently used by generated body proxies.
+
+    The panel selection decides how proxies collide with *each other*; a passive
+    collider is an obstacle, so it must cover every layer the proxies occupy or it
+    would silently stop colliding with whichever proxy sits on another layer.
+    """
+    union = [False] * MAX_COLLISION_BITS
+    found = False
     for obj in bpy.data.objects:
-        if not obj.get("rbs_generated") or obj.get("rbs_kind") not in {"BODY", "COLLIDER"}:
+        if not obj.get("rbs_generated") or obj.get("rbs_kind") != "BODY":
             continue
         if armature_name is not None and obj.get("rbs_armature") != armature_name:
             continue
         rb = obj.rigid_body
+        if rb is None:
+            continue
+        collections = rb.collision_collections
+        for index in range(min(len(collections), MAX_COLLISION_BITS)):
+            if collections[index]:
+                union[index] = True
+                found = True
+    if not found:
+        return RBS_COLLISION_BITS
+    return tuple(union)
+
+
+def _sync_collider_layers(armature_name=None):
+    """Give passive colliders every layer the body proxies use."""
+    layers = _proxy_layer_union(armature_name)
+    updated = 0
+    for obj in bpy.data.objects:
+        if not obj.get("rbs_generated") or obj.get("rbs_kind") != "COLLIDER":
+            continue
+        if armature_name is not None and obj.get("rbs_armature") != armature_name:
+            continue
+        rb = obj.rigid_body
+        if rb is None:
+            continue
+        _set_mask(rb, layers)
+        obj["rbs_collision_layers"] = [bool(value) for value in layers]
+        updated += 1
+    return updated, layers
+
+
+def _descendant_bone_names(armature, bone_names):
+    """The given bone names plus every descendant bone."""
+    names = set(bone_names)
+    for name in list(bone_names):
+        bone = armature.data.bones.get(name)
+        if bone is None:
+            continue
+        stack = list(bone.children)
+        while stack:
+            child = stack.pop()
+            if child.name in names:
+                continue
+            names.add(child.name)
+            stack.extend(child.children)
+    return names
+
+
+def _proxies_for_bone_set(armature, bone_names, kinds):
+    """Generated objects of ``kinds`` owned by any of the given bones."""
+    wanted = set(bone_names)
+    return [
+        obj for obj in bpy.data.objects
+        if obj.get("rbs_generated")
+        and obj.get("rbs_kind") in kinds
+        and obj.get("rbs_armature") == armature.name
+        and obj.get("rbs_bone") in wanted
+    ]
+
+
+def _apply_layers_to_objects(objects, layers):
+    """Write a collision-layer selection onto generated rigid bodies."""
+    legacy_bit = max(
+        (index for index, enabled in enumerate(layers) if enabled),
+        default=RBS_COLLISION_BIT,
+    )
+    updated = 0
+    for obj in objects:
+        rb = obj.rigid_body
+        if rb is None:
+            continue
+        _set_mask(rb, layers)
+        obj["rbs_collision_bit"] = legacy_bit
+        obj["rbs_collision_layers"] = [bool(value) for value in layers]
+        updated += 1
+    return updated
+
+
+def _normalize_body_collision_masks(armature_name=None, force=False):
+    """Give generated body proxies of one armature the selected collision layers.
+
+    Older versions assigned one of Blender's 20 collision layers to each bone,
+    which made long rigs and multiple chains consume the finite layer budget.
+    Proxies now share the layers selected on the panel (the last layer by
+    default), and the selection only changes how proxies collide with each other;
+    colliders are handled by ``_sync_collider_layers``.
+
+    ``force=False`` only tags objects that predate the recorded selection, which
+    is what the load-time pass wants: it must not move an armature that already
+    has its own layers.  ``force=True`` re-applies the current selection to the
+    whole armature, which is what creating a chain and the explicit "apply layers"
+    button need.
+    """
+    layers = _collision_layers_from_settings()
+    legacy_bit = max(
+        (index for index, enabled in enumerate(layers) if enabled),
+        default=RBS_COLLISION_BIT,
+    )
+    for obj in bpy.data.objects:
+        if not obj.get("rbs_generated") or obj.get("rbs_kind") != "BODY":
+            continue
+        if armature_name is not None and obj.get("rbs_armature") != armature_name:
+            continue
+        if not force and obj.get("rbs_collision_layers"):
+            # Already tagged by a previous run; keep whatever it was given.
+            continue
+        rb = obj.rigid_body
         if rb is not None:
-            _set_mask(rb, RBS_COLLISION_BITS)
-        # Retain this metadata for files created by earlier releases, but
-        # make it explicit that no per-bone collision layer is in use.
-        obj["rbs_collision_bit"] = RBS_COLLISION_BIT
+            _set_mask(rb, layers)
+        # Retain this metadata for files created by earlier releases, but make it
+        # explicit which layers are actually in use.
+        obj["rbs_collision_bit"] = legacy_bit
+        obj["rbs_collision_layers"] = [bool(value) for value in layers]
 
 
 def _proxy_collision_profile(obj):
@@ -651,12 +873,24 @@ def _stabilize_body_collider_overlaps(armature_name=None):
     ]
     if not bodies or not colliders:
         return
+    # Profiles and world positions are loop-invariant, and computing them inside
+    # the pair loop cost O(bodies x colliders) profile builds every time a chain
+    # was created, which is why creating anything got slower as the scene grew.
+    collider_data = []
+    for collider in colliders:
+        axis, half_length, radius = _proxy_collision_profile(collider)
+        collider_data.append((collider, axis, half_length, radius))
     changed = False
     for body in bodies:
         body_axis, body_half_length, body_radius = _proxy_collision_profile(body)
-        for collider in colliders:
-            collider_axis, collider_half_length, collider_radius = _proxy_collision_profile(collider)
-            delta = body.matrix_world.translation - collider.matrix_world.translation
+        body_location = body.matrix_world.translation
+        for collider, collider_axis, collider_half_length, collider_radius in collider_data:
+            delta = body_location - collider.matrix_world.translation
+            # Cheap bound first: nothing can overlap once the centres are farther
+            # apart than the sum of both bodies' axial and radial extents.
+            reach = body_half_length + collider_half_length + body_radius + collider_radius
+            if delta.length_squared > reach * reach:
+                continue
             axial_distance = abs(delta.dot(collider_axis))
             if axial_distance > body_half_length + collider_half_length:
                 continue
@@ -677,16 +911,20 @@ def _stabilize_body_collider_overlaps(armature_name=None):
             offset = direction * (required - radial_distance)
             rb = body.rigid_body
             if rb is not None:
+                # Hold the body only while its transform is written, so Bullet
+                # does not fight the correction.
                 rb.kinematic = True
             body.matrix_world.translation = body.matrix_world.translation + offset
-            bpy.context.view_layer.update()
+            body_location = body.matrix_world.translation
             if rb is not None:
-                rb.kinematic = True
-            body["rbs_overlap_adjusted"] = True
-            scene = _current_scene()
-            body["rbs_release_frame"] = int(scene.frame_current if scene else 0) + 1
-            _FOLLOW_RELEASE_NAMES.add(body.name)
+                # Release immediately.  A body proxy left on "Animated" is baked
+                # as a static input, so the flag must never survive an operator;
+                # the separation applied above is what avoids the first-step
+                # overlap, not a one-frame hold.
+                rb.kinematic = False
             changed = True
+    # One evaluation for all corrections; the per-correction update this replaced
+    # re-evaluated the whole scene for every adjusted body.
     if changed:
         bpy.context.view_layer.update()
 
@@ -769,11 +1007,213 @@ def _prepare_initial_follow_states(scene):
                 _FOLLOW_RELEASE_NAMES.add(obj.name)
 
 
-def _rigid_body_cache_is_baked(scene=None):
+def _rigid_body_cache_point_cache(scene=None):
+    """Return the scene's rigid-body point cache, or None when absent."""
     scene = scene or _current_scene()
     world = getattr(scene, "rigidbody_world", None) if scene is not None else None
-    point_cache = getattr(world, "point_cache", None) if world is not None else None
-    return bool(getattr(point_cache, "is_baked", False))
+    return getattr(world, "point_cache", None) if world is not None else None
+
+
+def _rigid_body_cache_is_baked(scene=None):
+    return bool(getattr(_rigid_body_cache_point_cache(scene), "is_baked", False))
+
+
+def _on_main_thread():
+    """Return True when the caller runs on Blender's main thread.
+
+    Blender's cache bake calls ``BKE_scene_graph_update_for_newframe_ex`` on its
+    own job thread, and that fires ``frame_change_post`` there.  Writing scene
+    data from a worker thread corrupts state the main thread is using at the same
+    moment; two separate crashes (a stale relation inside
+    ``deg_graph_detect_cycles`` and a bad pointer inside
+    ``wm_event_do_notifiers``) came from exactly that.  Handlers therefore refuse
+    to write unless they are on the main thread.
+    """
+    return threading.current_thread() is threading.main_thread()
+
+
+def _rigid_body_cache_is_baking(scene=None):
+    """Return True while the rigid-body point cache is being baked.
+
+    Blender's ``Rigid Body World > Cache > Bake`` button runs
+    ``BKE_ptcache_bake`` on a window-manager job thread, and that loop calls
+    ``BKE_scene_graph_update_for_newframe_ex`` once per frame.  The frame-change
+    handlers therefore run on the bake thread while the main thread keeps
+    redrawing the viewport, so both threads work on the same dependency graph.
+
+    Writing object transforms, parenting or rigid-body state from a handler in
+    that window mutates the graph from a second thread; Blender then follows a
+    stale relation inside ``deg_graph_detect_cycles`` and dies with an access
+    violation.  Every callback below therefore stays completely silent while a
+    bake is in progress.
+    """
+    if _BAKE_SUSPENDED:
+        return True
+    point_cache = _rigid_body_cache_point_cache(scene)
+    if point_cache is None:
+        return False
+    try:
+        return bool(point_cache.is_baking)
+    except AttributeError:
+        # ``is_baking`` is available in every supported Blender version; keep
+        # the guard total so a missing property can never break the handlers.
+        return False
+
+
+class _SuspendedSimulationCallbacks:
+    """Silence this add-on's simulation callbacks for the duration of a bake."""
+
+    __slots__ = ("_previous",)
+
+    def __enter__(self):
+        global _BAKE_SUSPENDED
+        self._previous = _BAKE_SUSPENDED
+        _BAKE_SUSPENDED = True
+        return self
+
+    def __exit__(self, _exc_type, _exc, _traceback):
+        global _BAKE_SUSPENDED
+        # Tolerate a mismatched __exit__ so a caller's mistake can never leave
+        # the flag stuck on and silence the simulation callbacks forever.
+        _BAKE_SUSPENDED = getattr(self, "_previous", False)
+        return False
+
+
+def _suspended_simulation_callbacks():
+    """Context manager used by the bake operators."""
+    return _SuspendedSimulationCallbacks()
+
+
+def _simulation_callbacks_suspended():
+    """True while this add-on has suspended its own simulation callbacks.
+
+    Feature modules must call this instead of reading ``_BAKE_SUSPENDED``:
+    ``from .core import *`` copies a module-level bool at import time, so the
+    copied name would never see later rebinds.
+    """
+    return bool(_BAKE_SUSPENDED)
+
+
+def _rigid_body_world_for_bake(scene, create=False):
+    """Return the scene's rigid-body world, optionally creating it."""
+    if scene is None:
+        return None
+    world = getattr(scene, "rigidbody_world", None)
+    if world is not None or not create:
+        return world
+    try:
+        bpy.ops.rigidbody.world_add()
+    except RuntimeError:
+        return getattr(scene, "rigidbody_world", None)
+    return getattr(scene, "rigidbody_world", None)
+
+
+def _clip_bake_iteration_value(value, minimum, maximum, fallback):
+    try:
+        number = int(value)
+    except (AttributeError, TypeError, ValueError):
+        return fallback
+    return min(max(number, minimum), maximum)
+
+
+def _apply_bake_iteration_settings(settings, context=None):
+    """Push the panel's iteration values onto the scene's rigid-body world.
+
+    ``settings`` is the ``AYARBS_Settings`` instance; Blender calls this as a
+    property update callback with ``(settings, context)``.
+    """
+    scene = getattr(context, "scene", None) if context is not None else None
+    scene = scene or _current_scene()
+    world = getattr(scene, "rigidbody_world", None) if scene is not None else None
+    if world is None or settings is None:
+        return
+    world.substeps_per_frame = _clip_bake_iteration_value(
+        getattr(settings, "bake_substeps_per_frame", None), 1, 200, 20
+    )
+    world.solver_iterations = _clip_bake_iteration_value(
+        getattr(settings, "bake_solver_iterations", None), 1, 1000, 20
+    )
+
+
+def _sync_bake_iteration_settings_from_world(scene=None):
+    """Show the rigid-body world's real values in the panel.
+
+    Users can also edit these two values in Blender's own Physics properties,
+    so the panel copies them back once per file load instead of silently
+    displaying stale numbers.
+    """
+    scene = scene or _current_scene()
+    world = getattr(scene, "rigidbody_world", None) if scene is not None else None
+    settings = getattr(scene, "rbs_settings", None) if scene is not None else None
+    if world is None or settings is None:
+        return
+    substeps = _clip_bake_iteration_value(
+        getattr(world, "substeps_per_frame", None), 1, 200, 20
+    )
+    iterations = _clip_bake_iteration_value(
+        getattr(world, "solver_iterations", None), 1, 1000, 20
+    )
+    # Assign only on change: the properties use an update callback that writes
+    # back to the world, and a no-op assignment would still fire it.
+    if int(getattr(settings, "bake_substeps_per_frame", substeps)) != substeps:
+        settings.bake_substeps_per_frame = substeps
+    if int(getattr(settings, "bake_solver_iterations", iterations)) != iterations:
+        settings.bake_solver_iterations = iterations
+
+
+def _format_duration(seconds):
+    """Human-readable duration for the bake estimate."""
+    try:
+        value = max(float(seconds), 0.0)
+    except (TypeError, ValueError):
+        return "未知"
+    if value < 60.0:
+        return f"{value:.1f} 秒"
+    minutes, rest = divmod(value, 60.0)
+    if minutes < 60.0:
+        return f"{int(minutes)} 分 {rest:.0f} 秒"
+    hours, minutes = divmod(int(minutes), 60)
+    return f"{hours} 小时 {minutes} 分"
+
+
+def _apply_bake_frame_range(settings, context=None):
+    """Write the panel's cache frame range onto the scene point cache.
+
+    Blender's own *Rigid Body World > Cache > Bake* bakes exactly
+    ``point_cache.frame_start`` .. ``point_cache.frame_end``, so these two
+    properties hold that same range instead of a private copy.
+    """
+    scene = getattr(context, "scene", None) if context is not None else None
+    scene = scene or _current_scene()
+    point_cache = _rigid_body_cache_point_cache(scene)
+    if point_cache is None or settings is None:
+        return
+    start = _clip_bake_iteration_value(
+        getattr(settings, "bake_frame_start", None), 0, 1000000, 1
+    )
+    end = _clip_bake_iteration_value(
+        getattr(settings, "bake_frame_end", None), 0, 1000000, 250
+    )
+    if end < start:
+        end = start
+    point_cache.frame_start = start
+    point_cache.frame_end = end
+
+
+def _sync_bake_frame_range_from_cache(scene=None):
+    """Show the point cache's real frame range in the panel once per load."""
+    scene = scene or _current_scene()
+    point_cache = _rigid_body_cache_point_cache(scene)
+    settings = getattr(scene, "rbs_settings", None) if scene is not None else None
+    if point_cache is None or settings is None:
+        return
+    start = int(getattr(point_cache, "frame_start", 1) or 0)
+    end = int(getattr(point_cache, "frame_end", 250) or 0)
+    # Assign only on change: the update callback writes back to the cache.
+    if int(getattr(settings, "bake_frame_start", start)) != start:
+        settings.bake_frame_start = start
+    if int(getattr(settings, "bake_frame_end", end)) != end:
+        settings.bake_frame_end = end
 
 
 @persistent
@@ -804,17 +1244,38 @@ def _rbs_load_post(_dummy):
     _migrate_body_limit_distance_constraints()
     _remove_nonphysics_rigid_bodies()
     _normalize_body_collision_masks()
+    _sync_collider_layers()
     _prepare_initial_follow_states(scene)
     for armature in (obj for obj in bpy.data.objects if obj.type == "ARMATURE"):
         ik_bones = _generated_ik_chain_bones(armature)
         if ik_bones:
             _restore_ik_colliders(armature)
+    _sync_bake_iteration_settings_from_world(scene)
+    _sync_bake_frame_range_from_cache(scene)
+    # _prepare_initial_follow_states re-arms the one-frame hold above, which
+    # leaves body proxies on "Animated".  Such a body is kinematic: it neither
+    # follows its bone nor simulates, so the invariant is re-asserted here too.
+    _normalize_rigid_body_animation()
     _configure_rigidbody_world_contact()
 
 
 @persistent
 def _rbs_frame_change_post(scene):
     """Release overlap and initial-follow proxies after the first frame."""
+    if not _on_main_thread():
+        # Never write from a bake job thread; see _on_main_thread.
+        return
+    if _rigid_body_cache_is_baking(scene):
+        # A bake evaluates the rigid-body world on its own job thread.  The
+        # chains stay attached only because the anchors, the root follow targets
+        # and the static IK helpers are moved *imperatively* by this add-on, so
+        # those transform writes must keep running: without them a bake hangs
+        # every chain at its build position (playback would still follow, which
+        # is exactly the "only during baking" symptom).  Structural and
+        # rigid-body writes stay off because rebuilding graph relations from the
+        # bake thread crashed Blender inside deg_graph_detect_cycles.
+        _update_follow_transforms_for_bake(scene)
+        return
     if _rigid_body_cache_is_baked(scene):
         # A baked cache already contains body transforms and kinematic state.
         # Do not scan every object or touch any rigid-body property while
@@ -1093,7 +1554,14 @@ def _detach_anchor_for_damped_follow(armature, pose_bone, anchor):
     anchor["rbs_root_follow_matrix"] = _flatten_matrix(follow_matrix)
 
 
-def _update_dynamic_root_anchors():
+def _update_dynamic_root_anchors(structural=True):
+    """Move every dynamic root anchor onto its follow bone.
+
+    ``structural=False`` writes transforms only.  That mode is used while a bake
+    runs: re-parenting and rigid-body state changes rebuild dependency-graph
+    relations, and doing that from the bake job thread crashed Blender inside
+    ``deg_graph_detect_cycles``.
+    """
     global _UPDATING_DYNAMIC_ROOT_ANCHORS
     if _UPDATING_DYNAMIC_ROOT_ANCHORS:
         return
@@ -1131,9 +1599,14 @@ def _update_dynamic_root_anchors():
                 follow_base = armature.matrix_world.copy()
             target_matrix = follow_base @ follow_matrix
             if _matrices_differ(anchor.matrix_world, target_matrix):
-                anchor.parent = None
+                if structural:
+                    anchor.parent = None
                 anchor.matrix_world = target_matrix
-            if anchor.rigid_body is not None and not anchor.rigid_body.kinematic:
+            if (
+                structural
+                and anchor.rigid_body is not None
+                and not anchor.rigid_body.kinematic
+            ):
                 # Mark the object as a kinematic input after the transform
                 # update so Bullet consumes the new world matrix on the next
                 # simulation step.
@@ -1220,6 +1693,140 @@ def _update_root_follow_targets():
                 target.matrix_world = body.matrix_world.copy()
     finally:
         _UPDATING_ROOT_FOLLOW_TARGETS = False
+
+
+def _update_follow_transforms_for_bake(scene=None):
+    """Refresh the imperative follow transforms while a bake is running.
+
+    The chains are attached by callbacks, not by parenting: the root anchor, the
+    root follow target the root bone tracks, and the static IK helpers are all
+    moved here.  A bake that skipped this would leave every chain hanging at its
+    build position while normal playback still followed correctly, which is the
+    "proxies only stop following during a bake" symptom.
+
+    Only transforms are written.  Re-parenting and rigid-body state changes are
+    deliberately excluded, because they rebuild dependency-graph relations and
+    that is what crashed Blender when it ran on the bake job thread.
+    """
+    _update_dynamic_root_anchors(structural=False)
+    _update_root_follow_targets()
+    _update_static_ik_helpers(scene, None, allow_during_bake=True)
+
+
+def _follow_target_matrix(obj):
+    """World matrix an imperatively-driven follower should have, or ``None``.
+
+    Mirrors the matrix math of ``_update_dynamic_root_anchors`` and
+    ``_update_static_ik_helpers``; those two move generated objects whose motion
+    depends only on animated bones, which is what makes it possible to sample the
+    motion up front as keyframes.
+    """
+    armature = bpy.data.objects.get(obj.get("rbs_armature", ""))
+    if armature is None or armature.type != "ARMATURE":
+        return None
+    follow_mode = obj.get("rbs_follow_mode")
+    if follow_mode == "DYNAMIC_ROOT":
+        bone_name = str(obj.get("rbs_follow_bone", "") or obj.get("rbs_bone", "") or "")
+        follow_matrix = _matrix_from_flat(obj.get("rbs_root_follow_matrix"))
+    elif follow_mode == "STATIC_IK":
+        bone_name = str(obj.get("rbs_bone", ""))
+        follow_matrix = _matrix_from_flat(obj.get("rbs_ik_follow_matrix"))
+    else:
+        return None
+    if follow_matrix is None:
+        return None
+    pose_bone = armature.pose.bones.get(bone_name) if bone_name else None
+    if pose_bone is not None:
+        base = armature.matrix_world @ pose_bone.matrix
+    else:
+        base = armature.matrix_world.copy()
+    return base @ follow_matrix
+
+
+def _bake_follow_key_targets():
+    """Generated followers whose motion the bake has to reproduce."""
+    return [
+        obj for obj in bpy.data.objects
+        if obj.get("rbs_generated")
+        and obj.get("rbs_armature")
+        and obj.get("rbs_follow_mode") in {"DYNAMIC_ROOT", "STATIC_IK"}
+    ]
+
+
+def _keyframe_follow_motion(scene, frame_start, frame_end):
+    """Sample the imperative follower motion into temporary keyframes.
+
+    **Not wired up.**  Measured on a 170-body character scene: sampling costs
+    about 1.1 s per frame because every frame needs a full scene evaluation,
+    while the actual bake needs 0.2 s per frame, so pre-keying to let Blender's
+    own bake job follow is roughly 12x more expensive than the bake itself.  The
+    bake therefore runs synchronously on the main thread instead, where the
+    imperative follow path (see ``_update_follow_transforms_for_bake``) is safe.
+    Kept as the starting point for a future plugin-owned keyframe bake.
+
+    Blender's own bake runs on a window-manager job thread and the add-on may not
+    write to the scene from there.  The root anchors and static IK helpers depend
+    only on animated bones, so their motion could be sampled here and then played
+    back by Blender's own animation system inside the bake.
+
+    Returns a restore record, or ``None`` when the selection cannot be keyed.
+    """
+    global _BAKE_FOLLOW_KEYS_ACTIVE
+    if scene is None or frame_end < frame_start:
+        return None
+    targets = _bake_follow_key_targets()
+    if not targets:
+        return []
+    for obj in targets:
+        # Generated followers never carry animation of their own; if one does,
+        # keying it would fight the user's data.
+        if obj.animation_data is not None:
+            return None
+    current_frame = int(getattr(scene, "frame_current", frame_start))
+    records = []
+    for obj in targets:
+        rotation_mode = obj.rotation_mode
+        channel = (
+            "rotation_quaternion" if rotation_mode == "QUATERNION" else "rotation_euler"
+        )
+        inserted = False
+        for frame in range(frame_start, frame_end + 1):
+            scene.frame_set(frame)
+            matrix = _follow_target_matrix(obj)
+            if matrix is None:
+                continue
+            obj.matrix_world = matrix
+            obj.keyframe_insert("location", frame=frame)
+            obj.keyframe_insert(channel, frame=frame)
+            inserted = True
+        if inserted:
+            records.append({"object": obj.name, "rotation_mode": rotation_mode})
+    scene.frame_set(current_frame)
+    _BAKE_FOLLOW_KEYS_ACTIVE = True
+    return records
+
+
+def _restore_follow_motion(records, scene=None):
+    """Drop the temporary keyframes and resume imperative following."""
+    global _BAKE_FOLLOW_KEYS_ACTIVE
+    for record in records or ():
+        obj = bpy.data.objects.get(record.get("object", ""))
+        if obj is None:
+            continue
+        try:
+            obj.animation_data_clear()
+        except (AttributeError, RuntimeError):
+            pass
+        try:
+            obj.rotation_mode = record.get("rotation_mode", obj.rotation_mode)
+        except (AttributeError, TypeError):
+            pass
+    _BAKE_FOLLOW_KEYS_ACTIVE = False
+    scene = scene or _current_scene()
+    if scene is not None:
+        _update_dynamic_root_anchors()
+        _update_root_follow_targets()
+        _update_static_ik_helpers(scene, None)
 
 
 def _migrate_root_damped_follow_targets():
@@ -1322,6 +1929,13 @@ def _sync_pending_initial_follow():
 
 @persistent
 def _rbs_depsgraph_update_post(scene, _depsgraph):
+    # Never write from a bake job thread; see _on_main_thread.
+    if not _on_main_thread():
+        return
+    # Never touch the graph while a bake job thread is rebuilding it; see
+    # _rigid_body_cache_is_baking for the crash this prevents.
+    if _rigid_body_cache_is_baking(scene):
+        return
     # A baked cache already contains the evaluated kinematic input. Skipping
     # anchor writes during preview prevents recursive depsgraph invalidation.
     if _rigid_body_cache_is_baked(scene):
@@ -1428,10 +2042,20 @@ def _freeze_helpers_on_ik_chain(armature, bone_names):
         _STATIC_IK_HELPER_NAMES.add(obj.name)
 
 
-def _update_static_ik_helpers(_scene, _depsgraph):
+def _update_static_ik_helpers(_scene, _depsgraph, allow_during_bake=False):
     """Follow IK bones imperatively without creating a dependency cycle."""
     global _UPDATING_STATIC_IK
     if _UPDATING_STATIC_IK:
+        return
+    if not _on_main_thread():
+        # Writing matrix_world from the bake thread corrupts the dependency
+        # graph; see _on_main_thread.
+        return
+    if not allow_during_bake and _rigid_body_cache_is_baking(_scene):
+        # Writing matrix_world from a bake job thread corrupts the dependency
+        # graph; the helpers resync on the next normal frame instead.  The
+        # build-in bake path passes allow_during_bake because it is known to run
+        # on the main thread.
         return
     if not _STATIC_IK_HELPER_NAMES:
         return
@@ -1556,6 +2180,9 @@ def _make_body_proxy(
     # property at -1 so callers can distinguish the shared mask from old
     # files that allocated a unique bit to each bone.
     obj["rbs_collision_bit"] = RBS_COLLISION_BIT
+    # Record the layers this proxy was created with, so a later non-forcing
+    # normalization can tell it apart from a proxy that predates the setting.
+    obj["rbs_collision_layers"] = [bool(value) for value in mask]
     return obj
 
 
@@ -2038,6 +2665,11 @@ def _remove_chain_damped_follow(armature, chain_id="", bone_names=()):
 def _remove_chain_for_build(armature, chain, root_bone):
     """Remove generated proxies that overlap the chain being rebuilt.
 
+    A chain may now be rebuilt from a different root (any selected bone), so
+    every existing chain that shares a bone with the new one is removed as a
+    whole.  Removing only the overlapping objects would leave the rest of the
+    old chain behind with an anchor and a damped follow pointing at nothing.
+
     Older files may not have ``rbs_chain_id`` metadata, so the fallback uses
     the generated object's bone metadata.  Objects for other bones remain in
     place and continue simulating.
@@ -2045,6 +2677,39 @@ def _remove_chain_for_build(armature, chain, root_bone):
     bone_names = {pb.name for pb in chain}
     root_name = root_bone.name
     chain_prefix = f"{armature.name}|{root_name}|"
+
+    # First pass: which existing chains does this build replace?
+    replaced_chain_ids = set()
+    for obj in bpy.data.objects:
+        if (
+            not obj.get("rbs_generated")
+            or obj.get("rbs_armature") != armature.name
+            or obj.get("rbs_kind") not in CHAIN_OBJECT_KINDS
+        ):
+            continue
+        chain_id = str(obj.get("rbs_chain_id", ""))
+        if not chain_id:
+            continue
+        # A rebuild with the same root may use a different selected length, so
+        # the prior complete chain is replaced even outside the new selection.
+        if chain_id.startswith(chain_prefix):
+            replaced_chain_ids.add(chain_id)
+            continue
+        # A different root: the old chain contains bones of the new chain, or it
+        # already owns the bone this build uses as its root (which would leave a
+        # body and an anchor on the same bone).  Either way it is superseded and
+        # must not be left half deleted.
+        bone = obj.get("rbs_bone")
+        if bone in bone_names or bone == root_name:
+            replaced_chain_ids.add(chain_id)
+
+    # The superseded chain's own damped follow has to go before its target
+    # objects are removed, otherwise the constraint is left with an empty
+    # target.  A same-root rebuild keeps it so the existing constraint is reused.
+    for chain_id in replaced_chain_ids:
+        if not chain_id.startswith(chain_prefix):
+            _remove_chain_damped_follow(armature, chain_id=chain_id)
+
     candidates = []
     for obj in bpy.data.objects:
         if (
@@ -2053,10 +2718,7 @@ def _remove_chain_for_build(armature, chain, root_bone):
             or obj.get("rbs_kind") not in CHAIN_OBJECT_KINDS
         ):
             continue
-        # A rebuild with the same root may use a different selected length.
-        # Remove the prior complete chain in that case, including bodies that
-        # are outside the current selection.
-        if str(obj.get("rbs_chain_id", "")).startswith(chain_prefix):
+        if str(obj.get("rbs_chain_id", "")) in replaced_chain_ids:
             candidates.append(obj)
             continue
         kind = obj.get("rbs_kind")
@@ -2144,11 +2806,36 @@ def _set_bone_selected(bone, selected):
     except AttributeError:
         pass
 
+
+def _selected_bone_names_in_armature(armature):
+    """Return bone names selected on the armature itself.
+
+    Blender 5.x stores bone selection on the pose bone and removed
+    ``Bone.select``, so the pose bones have to be read first.  Reading them also
+    works while the object is *not* in Pose mode, where
+    ``context.selected_pose_bones`` is always empty -- that is the state the
+    sidebar's targeted-delete buttons are used in.
+    """
+    names = []
+    pose = getattr(armature, "pose", None)
+    if pose is not None:
+        names.extend(
+            pose_bone.name for pose_bone in pose.bones if _bone_is_selected(pose_bone)
+        )
+    if names:
+        return names
+    # Blender 4.x also exposed the flag on the armature's data bones.
+    data = getattr(armature, "data", None)
+    if data is not None:
+        names.extend(bone.name for bone in data.bones if _bone_is_selected(bone))
+    return names
+
+
 def _current_selected_bone_name(context, armature):
     """Return the active selected pose bone name for a targeted delete.
 
     The panel is also available outside Pose mode, so fall back to the active
-    or uniquely selected armature data bone when no pose-bone context exists.
+    or uniquely selected armature bone when no pose-bone context exists.
     """
     if context.object is not armature:
         return None
@@ -2157,20 +2844,23 @@ def _current_selected_bone_name(context, armature):
         selected = context.selected_pose_bones or []
         if not selected or pose_bone in selected:
             return pose_bone.name
+    selected_names = _selected_bone_names_in_armature(armature)
     active = getattr(armature.data.bones, "active", None)
-    if active is not None and _bone_is_selected(active):
-        return active.name
-    selected = [bone for bone in armature.data.bones if _bone_is_selected(bone)]
-    return selected[0].name if len(selected) == 1 else None
+    active_name = getattr(active, "name", None)
+    if active_name:
+        active_pose = armature.pose.bones.get(active_name)
+        if active_pose is not None and _bone_is_selected(active_pose):
+            return active_name
+    return selected_names[0] if len(selected_names) == 1 else None
 
 
 def _selected_bone_names(context, armature):
     """Return all selected bone names for targeted per-bone operations.
 
     Pose-bone selection must be read before an operator changes mode.  The
-    data-bone fallback keeps the targeted delete usable when the panel is
-    drawn outside Pose mode, while the existing active-bone helper remains
-    the final compatibility fallback for older Blender contexts.
+    armature fallback keeps the targeted delete usable when the panel is drawn
+    outside Pose mode, while the active-bone helper remains the final
+    compatibility fallback for older Blender contexts.
     """
     if context.object is not armature:
         return []
@@ -2180,9 +2870,9 @@ def _selected_bone_names(context, armature):
     if names:
         return names
 
-    selected_data = [bone.name for bone in armature.data.bones if _bone_is_selected(bone)]
-    if selected_data:
-        return selected_data
+    names = _selected_bone_names_in_armature(armature)
+    if names:
+        return names
 
     active_name = _current_selected_bone_name(context, armature)
     return [active_name] if active_name else []
@@ -2382,36 +3072,40 @@ def _selected_chain(armature, root):
     return result
 
 
-def _is_structural_rig_root(pose_bone):
-    """Return whether a bone is a common global rig root boundary."""
-    if pose_bone is None:
-        return False
-    normalized = str(pose_bone.name).strip().lower()
-    normalized = normalized.replace("_", "").replace("-", "").replace(".", "")
-    return normalized in {
-        "root",
-        "head",
-        "center",
-        "spine",
-        "hips",
-        "pelvis",
-        "waist",
-        "neck",
-        "センター",
-    }
+def _selected_chain_roots(selected_pose_bones):
+    """Validate a multi-island chain selection and return its roots.
 
+    Returns ``(roots, reason)`` where ``roots`` is ``None`` when the selection is
+    not a valid multi-island selection.  Two rules apply, because either
+    violation would build a rigid-body chain twice on the same bone chain and
+    leave two overlapping proxies fighting each other:
 
-def _automatic_chain_root(pose_bone):
-    """Find the nearest connected chain root for a selected bone."""
-    current = pose_bone
-    while current is not None and current.parent is not None:
-        parent = current.parent
-        if _is_structural_rig_root(parent):
-            break
-        if len(getattr(parent, "children", ()) or ()) != 1:
-            break
-        current = parent
-    return current
+    * every island must contain exactly one bone, and
+    * no two islands may sit on the same bone chain.
+
+    Islands use the same direct parent-child components as the IK island
+    workflow, so a selection that spans an unselected gap counts as two islands
+    and is then rejected by the second rule.
+    """
+    components = _selected_bone_components(selected_pose_bones)
+    oversized = [component for component in components if len(component) != 1]
+    if oversized:
+        names = "、".join(pose_bone.name for pose_bone in oversized[0])
+        return None, (
+            f"{names} 位于同一个孤岛上：多孤岛模式下每个孤岛只能选择一根骨骼，"
+            "请只保留每条链作为根的那一根骨骼"
+        )
+
+    roots = [component[0] for component in components]
+    for index, root in enumerate(roots):
+        for other in roots[index + 1:]:
+            if _is_pose_descendant(root, other) or _is_pose_descendant(other, root):
+                return None, (
+                    f"{root.name} 与 {other.name} 位于同一条骨骼链上："
+                    "同一条链只会创建一次刚体链，请为每条链只选择一根骨骼"
+                )
+    roots.sort(key=_pose_bone_depth)
+    return roots, None
 
 
 def _all_descendant_chain(root):
@@ -2427,10 +3121,22 @@ def _all_descendant_chain(root):
 
 
 def _selected_chain_plans(armature, active_pose_bone, selected_pose_bones):
-    """Return ``[(root, descendants), ...]`` for legacy or convenience mode."""
+    """Return ``(plans, reason)`` for one chain build.
+
+    ``plans`` is ``[(root, descendants), ...]``.  A chain is always built
+    *downwards* from whichever bone is treated as its root: the add-on no longer
+    walks up to the top of the bone chain, so a chain may start at any bone and
+    the damped follow no longer has to sit on the most rootward bone.
+
+    The original active-root plus selected-descendants workflow is still
+    preserved when the selection is exactly that chain (it is also how a chain is
+    trimmed).  Every other selection must provide one root bone per island; see
+    :func:`_selected_chain_roots`, which reports why an invalid one is refused.
+    ``reason`` carries that message so the operator can show it verbatim.
+    """
     selected = list(selected_pose_bones or [])
     if active_pose_bone is None or not selected:
-        return []
+        return [], None
 
     # Preserve the original active-root plus selected-descendants workflow
     # only when the selection contains exactly that one chain.
@@ -2439,20 +3145,28 @@ def _selected_chain_plans(armature, active_pose_bone, selected_pose_bones):
     legacy_names.update(pb.name for pb in legacy_chain)
     selected_names = {pb.name for pb in selected}
     if legacy_chain and selected_names == legacy_names:
-        return [(active_pose_bone, legacy_chain)]
+        return [(active_pose_bone, legacy_chain)], None
 
-    roots = []
-    seen = set()
-    for pose_bone in selected:
-        root = _automatic_chain_root(pose_bone)
-        if root is None or root.name in seen:
-            continue
-        seen.add(root.name)
+    roots, reason = _selected_chain_roots(selected)
+    if roots is None:
+        return [], reason
+
+    plans = []
+    childless = []
+    for root in roots:
         chain = _all_descendant_chain(root)
         if chain:
-            roots.append((root, chain))
-    roots.sort(key=lambda item: _pose_bone_depth(item[0]))
-    return roots
+            plans.append((root, chain))
+        else:
+            childless.append(root.name)
+    if childless:
+        return [], (
+            "以下骨骼没有子骨骼，不能作为刚体链的根："
+            + "、".join(childless)
+            + "；请改选链条中靠上的骨骼作为根"
+        )
+    plans.sort(key=lambda item: _pose_bone_depth(item[0]))
+    return plans, None
 
 
 def _rotation_transfer_pairs(armature, active_pose_bone, selected_pose_bones):
@@ -2535,8 +3249,13 @@ def _selected_ik_chain(active_pose_bone):
     return chain
 
 
-def _selected_ik_components(selected_pose_bones):
-    """Return connected components of the selected pose-bone subgraph."""
+def _selected_bone_components(selected_pose_bones):
+    """Return connected components of the selected pose-bone subgraph.
+
+    Two selected bones are connected only when one is the other's direct parent
+    or child, so an unselected gap splits the selection into separate islands.
+    Both the IK island workflow and the chain-root validation use this.
+    """
     selected = {pb.name: pb for pb in (selected_pose_bones or []) if pb is not None}
     remaining = set(selected)
     components = []
@@ -2563,7 +3282,7 @@ def _selected_ik_components(selected_pose_bones):
 
 def _selected_ik_two_island_chain(selected_pose_bones, active_pose_bone):
     """Validate and return ``(chain, reason)`` for the two-island workflow."""
-    components = _selected_ik_components(selected_pose_bones)
+    components = _selected_bone_components(selected_pose_bones)
     if len(components) != 2:
         return None, None
     active_component = next(

@@ -18,18 +18,27 @@ class AYARBS_OT_add_colliders(bpy.types.Operator):
             return {"CANCELLED"}
         settings = context.scene.rbs_settings
         _ensure_world()
-        # Normalize chains created by older releases before adding a passive
-        # collider.  This guarantees that every generated body can interact
-        # with the collider even when the chain predates shared masks.
+        # Tag proxies from older releases, but never re-layer the chain here: the
+        # panel selection decides how proxies collide with each other, and adding
+        # an obstacle must not change that.  A collider is an obstacle, so it
+        # covers every layer the proxies actually use.
         _normalize_body_collision_masks(arm.name)
+        collider_layers = _proxy_layer_union(arm.name)
         _root, _bodies, collider_coll = physics_collections()
         bpy.ops.object.mode_set(mode="OBJECT")
         _remove_constraint_rigid_bodies()
         count = 0
+        created = []
+        # Index the existing colliders once.  Scanning every object inside the
+        # per-bone loop made adding colliders O(bones x scene), so the more
+        # proxies a scene already had, the slower every add became.
+        existing_colliders = {}
+        for old in list(bpy.data.objects):
+            if old.get("rbs_kind") == "COLLIDER" and old.get("rbs_armature") == arm.name:
+                existing_colliders.setdefault(old.get("rbs_bone"), []).append(old)
         for pb in selected:
-            for old in list(bpy.data.objects):
-                if old.get("rbs_kind") == "COLLIDER" and old.get("rbs_armature") == arm.name and old.get("rbs_bone") == pb.name:
-                    bpy.data.objects.remove(old, do_unlink=True)
+            for old in existing_colliders.pop(pb.name, ()):
+                bpy.data.objects.remove(old, do_unlink=True)
             head, tail, delta, length = _bone_points(arm, pb)
             name = f"{PREFIX}COLLIDER_{arm.name}_{pb.name}"
             if settings.collider_shape == "SPHERE":
@@ -100,10 +109,14 @@ class AYARBS_OT_add_colliders(bpy.types.Operator):
                 obj["rbs_follow_mode"] = "BONE"
             # Parent transforms can change the evaluated world dimensions.
             # Rebuild Bullet's shape after parenting so physics and the
-            # visible proxy share the exact same center and extents.
-            _refresh_rigidbody_collision_shape(obj, settings.collider_shape)
+            # visible proxy share the exact same center and extents.  The
+            # dependency graph is flushed once after the loop instead of once
+            # per collider, which used to re-evaluate the whole scene N times.
+            _refresh_rigidbody_collision_shape(
+                obj, settings.collider_shape, update=False
+            )
+            created.append(obj)
             obj["rbs_collision_shape"] = settings.collider_shape
-            obj["rbs_collision_dimensions"] = [float(value) for value in obj.dimensions]
             _configure_collision_contact(rb, settings.collider_radius)
             # Passive colliders driven by a pose or IK bone must be marked as
             # animated/kinematic so Bullet refreshes their transform each
@@ -111,7 +124,7 @@ class AYARBS_OT_add_colliders(bpy.types.Operator):
             rb.kinematic = True
             rb.friction = 0.7
             rb.restitution = 0.0
-            _set_mask(rb, RBS_COLLISION_BITS)
+            _set_mask(rb, collider_layers)
             obj["rbs_generated"] = True
             obj["rbs_kind"] = "COLLIDER"
             obj["rbs_collision_bit"] = RBS_COLLISION_BIT
@@ -120,10 +133,24 @@ class AYARBS_OT_add_colliders(bpy.types.Operator):
             obj.hide_viewport = not settings.colliders_visible
             obj.hide_render = not settings.colliders_visible
             count += 1
+        if created:
+            # One flush for every new collider: the shape cycle and the parenting
+            # only need the graph evaluated once, and the recorded dimensions are
+            # read after it so they describe the final world size.
+            bpy.context.view_layer.update()
+            for obj in created:
+                obj["rbs_collision_dimensions"] = [float(value) for value in obj.dimensions]
+        # Older colliders of this armature must cover the proxies' layers too.
+        synced, synced_layers = _sync_collider_layers(arm.name)
         _stabilize_body_collider_overlaps(arm.name)
         bpy.context.view_layer.objects.active = arm
         arm.select_set(True)
         bpy.ops.object.mode_set(mode="POSE")
+        # Adding a collider may have held bodies on "Animated" to push them out
+        # of the new obstacle.  Body proxies must leave the operator dynamic, or
+        # a bake would record them as static input; the passive colliders keep
+        # the flag.
+        _normalize_rigid_body_animation(arm.name)
         self.report({"INFO"}, f"已添加 {count} 个被动碰撞体")
         return {"FINISHED"}
 
@@ -173,19 +200,28 @@ class AYARBS_OT_remove_colliders_selected(bpy.types.Operator):
         if arm is None:
             self.report({"WARNING"}, "请先选择一个骨架")
             return {"CANCELLED"}
-        bone_name = _current_selected_bone_name(context, arm)
-        if not bone_name:
-            self.report({"WARNING"}, "请在姿态模式下选择一根骨骼")
+        bone_names = _selected_bone_names(context, arm)
+        if not bone_names:
+            self.report({"WARNING"}, "请在姿态模式下选择需要删除碰撞体的骨骼（可多选）")
             return {"CANCELLED"}
         old_mode = arm.mode
         if old_mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
-        removed = _remove_selected_colliders(arm, bone_name)
+        removed = 0
+        missing = []
+        for bone_name in bone_names:
+            count = _remove_selected_colliders(arm, bone_name)
+            removed += count
+            if not count:
+                missing.append(bone_name)
         if old_mode != "OBJECT":
             bpy.context.view_layer.objects.active = arm
             bpy.ops.object.mode_set(mode=old_mode)
         if not removed:
-            self.report({"WARNING"}, f"骨骼 {bone_name} 没有找到碰撞体")
+            self.report({"WARNING"}, "选中的骨骼都没有碰撞体")
             return {"CANCELLED"}
-        self.report({"INFO"}, f"已删除骨骼 {bone_name} 的碰撞体")
+        message = f"已删除 {removed} 个碰撞体（选中 {len(bone_names)} 根骨骼）"
+        if missing:
+            message += f"；{len(missing)} 根骨骼没有碰撞体"
+        self.report({"INFO"}, message)
         return {"FINISHED"}

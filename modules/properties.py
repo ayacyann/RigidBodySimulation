@@ -23,6 +23,16 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
     linear_damping: FloatProperty(name="线性阻尼", default=0.85, min=0.0, max=1.0, description="Linear Damping")
     angular_damping: FloatProperty(name="角阻尼", default=0.45, min=0.0, max=1.0, description="Angular Damping")
     follow_strength: FloatProperty(name="根骨骼跟随强度", default=0.5, min=0.0, max=1.0, description="Root Follow Strength")
+    chain_collision_layers: BoolVectorProperty(
+        name="碰撞层",
+        size=MAX_COLLISION_BITS,
+        default=[index == RBS_COLLISION_BIT for index in range(MAX_COLLISION_BITS)],
+        description=(
+            "Blender collision layers used for newly created chains and their "
+            "colliders; several layers may be selected. Defaults to the last "
+            "layer, which is what earlier versions used for every generated body"
+        ),
+    )
     damped_follow_strength: FloatProperty(name="阻尼跟随强度", default=0.5, min=0.0, max=1.0, description="Damped Follow Strength")
     spring_stiffness: FloatProperty(name="链条弹簧刚度", default=10.0, min=1.0, max=100.0, description="Chain Spring Stiffness")
     spring_damping: FloatProperty(name="链条弹簧阻尼", default=7.5, min=1.0, max=100.0, description="Chain Spring Damping")
@@ -44,6 +54,93 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
     )
     colliders_visible: BoolProperty(name="显示碰撞体", default=True, description="Show Colliders")
     bodies_visible: BoolProperty(name="显示刚体代理", default=True, description="Show Body Proxies")
+    # The two bake iteration parameters mirror the scene rigid-body world. Both
+    # are pushed to the world by an update callback, so the panel and Blender's
+    # own Physics properties always describe the same bake.
+    bake_substeps_per_frame: IntProperty(
+        name="每帧步数",
+        default=20,
+        min=1,
+        max=200,
+        description=(
+            "Rigid Body World substeps per frame: higher values stabilise fast "
+            "motion and small colliders, and lengthen the bake"
+        ),
+        update=_apply_bake_iteration_settings,
+    )
+    bake_frame_start: IntProperty(
+        name="起始帧",
+        default=1,
+        min=0,
+        max=1000000,
+        description=(
+            "Rigid-body cache start frame: the same range Blender's own Bake uses"
+        ),
+        update=_apply_bake_frame_range,
+    )
+    bake_frame_end: IntProperty(
+        name="结束帧",
+        default=250,
+        min=0,
+        max=1000000,
+        description=(
+            "Rigid-body cache end frame: the same range Blender's own Bake uses"
+        ),
+        update=_apply_bake_frame_range,
+    )
+    bake_frame_seconds: FloatProperty(
+        name="每帧烘焙耗时",
+        default=0.0,
+        min=0.0,
+        precision=3,
+        description=(
+            "Seconds per baked frame measured by the short probe bake; used to "
+            "predict the total bake time and the finishing clock time"
+        ),
+    )
+    bake_estimate_frames: IntProperty(
+        name="预估帧数",
+        default=0,
+        min=0,
+        description=(
+            "Frame count the current prediction was measured for; the Bake button "
+            "re-measures when this no longer matches the cache range"
+        ),
+    )
+    frames_bake_running: BoolProperty(
+        name="关键帧烘焙进行中",
+        default=False,
+        description="True while Bake to Frames is still sampling or writing keys",
+    )
+    frames_bake_progress: FloatProperty(
+        name="关键帧烘焙进度",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        description="0-1 progress of Bake to Frames, shown as a bar in the sidebar",
+    )
+    frames_bake_status: StringProperty(
+        name="关键帧烘焙状态",
+        default="",
+        description="Current Bake to Frames step, e.g. which frame is being sampled",
+    )
+    bake_estimate_text: StringProperty(
+        name="烘焙预估",
+        default="",
+        description="Last bake prediction: seconds per frame, total time, finish time",
+    )
+    bake_solver_iterations: IntProperty(
+        name="求解器迭代次数",
+        default=20,
+        min=1,
+        max=1000,
+        description=(
+            "Rigid Body World solver iterations: higher values improve contact "
+            "accuracy, and lengthen the bake"
+        ),
+        update=_apply_bake_iteration_settings,
+    )
     chain_preset: EnumProperty(
         name="刚体链预设",
         items=_chain_preset_items,

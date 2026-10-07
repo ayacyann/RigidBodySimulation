@@ -56,23 +56,23 @@ class AYARBS_OT_remove_rotation_transfer(bpy.types.Operator):
     bl_label = "删除旋转传递"
     bl_options = {"REGISTER", "UNDO"}
 
-    @classmethod
-    def poll(cls, context):
-        return (
-            context.object is not None
-            and context.object.type == "ARMATURE"
-            and context.object.mode == "POSE"
-            and context.active_pose_bone is not None
-        )
-
     def execute(self, context):
-        armature = context.object
-        selected = list(context.selected_pose_bones or [])
-        if not selected:
-            self.report({"WARNING"}, "请在姿态模式下选择需要删除旋转传递的骨骼")
+        # No poll: like the other targeted deletes, this button has to work
+        # while the sidebar is used in Object or Edit mode, so the selection is
+        # read through the shared helper and validated here.
+        armature = context.object if context.object and context.object.type == "ARMATURE" else None
+        if armature is None:
+            self.report({"WARNING"}, "请先选择一个骨架")
+            return {"CANCELLED"}
+        bone_names = _selected_bone_names(context, armature)
+        if not bone_names:
+            self.report({"WARNING"}, "请先选中需要删除旋转传递的骨骼")
             return {"CANCELLED"}
         removed = 0
-        for pose_bone in selected:
+        for bone_name in bone_names:
+            pose_bone = armature.pose.bones.get(bone_name)
+            if pose_bone is None:
+                continue
             for constraint in list(pose_bone.constraints):
                 if constraint.name.startswith(ROTATION_TRANSFER_PREFIX):
                     pose_bone.constraints.remove(constraint)
@@ -90,16 +90,14 @@ class AYARBS_OT_remove_all_rotation_transfer(bpy.types.Operator):
     bl_label = "删除所有旋转传递"
     bl_options = {"REGISTER", "UNDO"}
 
-    @classmethod
-    def poll(cls, context):
-        return (
-            context.object is not None
-            and context.object.type == "ARMATURE"
-            and context.object.mode == "POSE"
-        )
-
     def execute(self, context):
-        armature = context.object
+        # The other "delete all" buttons stay available in Object/Edit mode;
+        # this one used to be Pose-mode only, which greyed it out on a sidebar
+        # the add-on documents as usable in every mode.
+        armature = context.object if context.object and context.object.type == "ARMATURE" else None
+        if armature is None:
+            self.report({"WARNING"}, "请先选择一个骨架")
+            return {"CANCELLED"}
         removed = 0
         for pose_bone in armature.pose.bones:
             for constraint in list(pose_bone.constraints):
