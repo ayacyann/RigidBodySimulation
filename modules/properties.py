@@ -1,6 +1,26 @@
 """v1.2.0 feature module; class bodies are kept behavior-compatible."""
 from .core import *
 
+def _cb_solver_backend(self, context):
+    from .gpu_solver import on_solver_backend_updated
+    on_solver_backend_updated(self, context)
+
+
+def _cb_gpu_live_drag(self, context):
+    from .gpu_solver import on_gpu_live_drag_updated
+    on_gpu_live_drag_updated(self, context)
+
+
+def _cb_gpu_preview_mode(self, context):
+    from .gpu_solver import on_gpu_preview_mode_updated
+    on_gpu_preview_mode_updated(self, context)
+
+
+def _cb_gpu_xpbd_params(self, context):
+    from .gpu_solver import on_gpu_xpbd_params_updated
+    on_gpu_xpbd_params_updated(self, context)
+
+
 class AYARBS_ChainPreset(bpy.types.PropertyGroup):
     """A user preset stored in the .blend scene."""
 
@@ -207,3 +227,66 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
     )
     chain_preset_name: StringProperty(name="自定义预设名称", default="", description="Custom Preset Name")
     chain_presets: CollectionProperty(type=AYARBS_ChainPreset)
+    unity_export_dir: StringProperty(name="Unity导出目录", default="", subtype="DIR_PATH")
+    unity_base_name: StringProperty(name="Unity文件名", default="rig")
+    unity_model_format: EnumProperty(name="模型格式", items=(("GLB", "GLB", ""), ("FBX", "FBX", ""), ("NONE", "None", "")), default="GLB")
+    unity_convention: EnumProperty(name="坐标约定", items=(("GLTF_FRONT_MINUS_Y", "glTF", ""), ("SWAP_YZ", "Swap YZ", "")), default="GLTF_FRONT_MINUS_Y")
+    unity_pose_source: EnumProperty(name="姿态来源", items=(("INITIAL", "Initial", ""), ("CURRENT", "Current", ""), ("START_FRAME", "Start Frame", "")), default="INITIAL")
+    unity_include_vanilla: BoolProperty(name="包含原生刚体", default=True)
+    unity_export_animations: BoolProperty(name="导出动画", default=True)
+    unity_binary_threshold: IntProperty(name="二进制阈值", default=2000, min=0)
+    unity_last_report_summary: StringProperty(name="Unity状态", default="", options={"SKIP_SAVE"})
+    unity_last_report_errors: IntProperty(name="Unity错误", default=0, min=0, options={"SKIP_SAVE"})
+    unity_last_report_warnings: IntProperty(name="Unity警告", default=0, min=0, options={"SKIP_SAVE"})
+    unity_last_export_path: StringProperty(name="Unity最后导出", default="", options={"SKIP_SAVE"})
+    solver_backend: EnumProperty(
+        name="解算后端",
+        items=(
+            ("BULLET_CPU", "Bullet (CPU)", "Blender built-in Bullet CPU rigid-body world"),
+            ("XPBD_GPU", "XPBD (GPU)", "Native gpu.compute XPBD matching Unity GPU solver 1:1 (auto-pauses Bullet)"),
+        ),
+        default="BULLET_CPU",
+        update=_cb_solver_backend,
+    )
+    gpu_quality_preset: EnumProperty(
+        name="质量预设",
+        items=(
+            ("PERFORMANCE", "性能优先 (6步)", "Fast preview: 6 substeps, 1 iteration"),
+            ("BALANCED", "速度与精度平衡 (10步)", "Recommended: 10 substeps, joint damping, box manifold, gyro"),
+            ("ACCURACY", "高精度 (16步×2)", "High fidelity: 16 substeps, 2 constraint iterations"),
+            ("CUSTOM", "自定义", "Manual substep and iteration controls"),
+        ),
+        default="BALANCED",
+    )
+    gpu_preview_mode: EnumProperty(
+        name="预览模式",
+        items=(
+            ("LIVE_ARMATURE", "实时骨架驱动", "Drive pose bones directly with topological parent-first FK"),
+            ("GPU_OVERLAY_ONLY", "仅GPU视口代理", "Zero-readback GPU line overlay without touching PoseBones"),
+        ),
+        default="LIVE_ARMATURE",
+        update=_cb_gpu_preview_mode,
+    )
+    gpu_live_drag: BoolProperty(
+        name="静止帧拖拽实时甩动",
+        default=False,
+        update=_cb_gpu_live_drag,
+    )
+    gpu_substeps: IntProperty(name="GPU子步数", default=10, min=1, max=64)
+    gpu_constraint_iters: IntProperty(name="约束迭代次数", default=1, min=1, max=4)
+    gpu_joint_damping: BoolProperty(name="关节相对速度阻尼", default=True)
+    gpu_lin_stiff_scale: FloatProperty(name="线刚度校准倍率", default=1.0, min=0.0001, max=100.0, update=_cb_gpu_xpbd_params)
+    gpu_ang_stiff_scale: FloatProperty(name="角刚度校准倍率", default=0.005, min=0.00001, max=10.0, precision=4, update=_cb_gpu_xpbd_params)
+    gpu_damping_scale: FloatProperty(name="阻尼校准倍率", default=1.0, min=0.0, max=5.0, update=_cb_gpu_xpbd_params)
+    gpu_inertia_inflation: FloatProperty(name="细长惯性稳定下限", default=0.25, min=0.0, max=0.8, update=_cb_gpu_xpbd_params)
+    gpu_pose_smoothing: FloatProperty(
+        name="实时姿态平滑",
+        default=0.15,
+        min=0.0,
+        max=0.85,
+        subtype="FACTOR",
+        description="Temporal quaternion smoothing for live GPU preview (0 = raw physics, higher = smoother)",
+    )
+    gpu_preview_active: BoolProperty(name="GPU预览运行中", default=False, options={"SKIP_SAVE"})
+    gpu_active_backend: StringProperty(name="当前活跃后端", default="", options={"SKIP_SAVE"})
+    gpu_perf_summary: StringProperty(name="XPBD耗时统计", default="", options={"SKIP_SAVE"})

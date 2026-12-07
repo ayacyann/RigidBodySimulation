@@ -41,8 +41,17 @@ class AYARBS_PT_panel(bpy.types.Panel):
             f"Chains {chains} · Bodies {bodies} · Joints {joints} · Colliders {colliders}",
         )
         box.label(text=stats_text, icon="OUTLINER_OB_ARMATURE")
+        settings = context.scene.rbs_settings
+        xpbd_active = bool(getattr(settings, "gpu_preview_active", False))
+        active_backend = str(getattr(settings, "gpu_active_backend", "") or "")
         status_row = box.row(align=True)
-        if has_baked_frames:
+        if xpbd_active:
+            backend_tag = "XPBD (GPU)" if active_backend == "XPBD_GPU" else "XPBD (GPU 回退)"
+            status_row.label(
+                text=_ui_text(context, f"状态：{backend_tag} 实时中", "Mode: XPBD (GPU) Live"),
+                icon="SHADERFX",
+            )
+        elif has_baked_frames:
             status_row.label(
                 text=_ui_text(context, "状态：关键帧驱动", "Mode: Keyframe Driven"),
                 icon="KEYFRAME_HLT",
@@ -54,7 +63,7 @@ class AYARBS_PT_panel(bpy.types.Panel):
             )
         elif bodies > 0:
             status_row.label(
-                text=_ui_text(context, "状态：物理运行中", "Mode: Physics Active"),
+                text=_ui_text(context, "状态：Bullet (CPU) 运行中", "Mode: Bullet (CPU) Active"),
                 icon="PLAY",
             )
         else:
@@ -63,7 +72,7 @@ class AYARBS_PT_panel(bpy.types.Panel):
                 icon="INFO",
             )
         mute_row = status_row.row(align=True)
-        mute_row.enabled = bodies > 0 and not has_baked_frames
+        mute_row.enabled = bodies > 0 and not has_baked_frames and not xpbd_active
         mute_row.operator(
             "rbs.toggle_physics_mute",
             text=_ui_text(
@@ -74,6 +83,13 @@ class AYARBS_PT_panel(bpy.types.Panel):
             icon="PLAY" if physics_muted else "PAUSE",
             depress=physics_muted,
         )
+        if bodies > 0 and not has_baked_frames:
+            solver_row = box.row(align=True)
+            solver_row.prop(settings, "solver_backend", expand=True)
+        if xpbd_active:
+            perf_text = str(getattr(settings, "gpu_perf_summary", "") or "")
+            if perf_text:
+                box.label(text=perf_text, icon="TIME")
 
 
 class AYARBS_PT_bake(bpy.types.Panel):
@@ -549,11 +565,104 @@ class AYARBS_PT_rotation_transfer(bpy.types.Panel):
         row.operator("rbs.remove_rotation_transfer", text=_ui_text(context, "删除", "Delete"), icon="TRASH")
 
 
+class AYARBS_PT_gpu_solver(bpy.types.Panel):
+    bl_label = "GPU XPBD Solver"
+    bl_idname = "AYARBS_PT_gpu_solver"
+    bl_parent_id = "AYARBS_PT_panel"
+    bl_order = 6
+    bl_options = {"DEFAULT_CLOSED"}
+    bl_space_type = _PANEL_SPACE["bl_space_type"]
+    bl_region_type = _PANEL_SPACE["bl_region_type"]
+    bl_category = _PANEL_SPACE["bl_category"]
+
+    def draw(self, context):
+        s = context.scene.rbs_settings
+        layout = self.layout
+        layout.prop(s, "solver_backend", text=_ui_text(context, "解算后端", "Backend"))
+        layout.prop(s, "gpu_quality_preset", text=_ui_text(context, "质量预设", "Preset"))
+        layout.prop(s, "gpu_preview_mode", text=_ui_text(context, "预览模式", "Preview Mode"))
+        layout.prop(s, "gpu_pose_smoothing", text=_ui_text(context, "平滑滤波", "Smoothing"), slider=True)
+        layout.prop(s, "gpu_live_drag", text=_ui_text(context, "拖拽实时甩动", "Live Drag"))
+        if s.gpu_quality_preset == "CUSTOM":
+            row = layout.row(align=True)
+            row.prop(s, "gpu_substeps", text=_ui_text(context, "子步", "Substeps"))
+            row.prop(s, "gpu_constraint_iters", text=_ui_text(context, "迭代", "Iters"))
+            layout.prop(s, "gpu_joint_damping", text=_ui_text(context, "关节速度阻尼", "Joint Damp"))
+        box = layout.box()
+        box.label(text=_ui_text(context, "Unity 同源 XPBD 参数", "Shared XPBD Calibration"))
+        row = box.row(align=True)
+        row.prop(s, "gpu_lin_stiff_scale", text=_ui_text(context, "线刚度", "Lin K"))
+        row.prop(s, "gpu_ang_stiff_scale", text=_ui_text(context, "角刚度", "Ang K"))
+        row = box.row(align=True)
+        row.prop(s, "gpu_damping_scale", text=_ui_text(context, "阻尼", "Damp"))
+        row.prop(s, "gpu_inertia_inflation", text=_ui_text(context, "惯性下限", "Inertia"))
+
+        row = layout.row(align=True)
+        toggle_label = (
+            _ui_text(context, "停止 GPU 预览 (切回 Bullet)", "Stop GPU Preview")
+            if s.gpu_preview_active
+            else _ui_text(context, "启动 GPU 实时预览", "Start GPU Preview")
+        )
+        row.operator(
+            "rbs.gpu_toggle_preview",
+            text=toggle_label,
+            icon="PAUSE" if s.gpu_preview_active else "PLAY",
+            depress=bool(s.gpu_preview_active),
+        )
+        row.operator("rbs.gpu_reset_state", text=_ui_text(context, "重置", "Reset"), icon="LOOP_BACK")
+        layout.operator("rbs.gpu_bake_to_frames", text=_ui_text(context, "GPU 极速烘焙关键帧", "GPU Batch Bake Keys"), icon="KEYTYPE_KEYFRAME_VEC")
+        if s.gpu_preview_active or s.gpu_active_backend:
+            info_box = layout.box()
+            if s.gpu_preview_active:
+                rbw = getattr(context.scene, "rigidbody_world", None)
+                bullet_state = (
+                    _ui_text(context, "Bullet 已自动暂停", "Bullet paused")
+                    if (rbw is None or not rbw.enabled)
+                    else _ui_text(context, "警告：Bullet 仍在运行", "Warn: Bullet active")
+                )
+                info_box.label(
+                    text=f"{_ui_text(context, '运行中', 'Live')}: {s.gpu_active_backend} · {bullet_state}",
+                    icon="SHADERFX",
+                )
+            else:
+                info_box.label(
+                    text=f"{_ui_text(context, '未运行（上次后端', 'Idle (last')}: {s.gpu_active_backend}{_ui_text(context, '）', ')')}",
+                    icon="INFO",
+                )
+            if s.gpu_perf_summary:
+                info_box.label(text=s.gpu_perf_summary, icon="TIME")
+
+
+class AYARBS_PT_unity_bridge(bpy.types.Panel):
+    bl_label = "Unity GPU Bridge"
+    bl_idname = "AYARBS_PT_unity_bridge"
+    bl_parent_id = "AYARBS_PT_panel"
+    bl_order = 7
+    bl_options = {"DEFAULT_CLOSED"}
+    bl_space_type = _PANEL_SPACE["bl_space_type"]
+    bl_region_type = _PANEL_SPACE["bl_region_type"]
+    bl_category = _PANEL_SPACE["bl_category"]
+
+    def draw(self, context):
+        settings = context.scene.rbs_settings
+        layout = self.layout
+        for prop, zh, en in (("unity_export_dir", "导出目录", "Output Directory"), ("unity_base_name", "文件名", "Base Name"), ("unity_model_format", "模型格式", "Model Format"), ("unity_convention", "坐标约定", "Convention"), ("unity_pose_source", "姿态来源", "Pose Source"), ("unity_include_vanilla", "包含原生刚体", "Include Vanilla"), ("unity_export_animations", "导出动画", "Export Animations"), ("unity_binary_threshold", "二进制阈值", "Binary Threshold")):
+            layout.prop(settings, prop, text=_ui_text(context, zh, en))
+        layout.operator("rbs.validate_unity_bridge", text=_ui_text(context, "验证", "Validate"), icon="CHECKMARK")
+        layout.operator("rbs.export_unity_bridge", text=_ui_text(context, "导出模型 + .rbsb", "Export Model + .rbsb"), icon="EXPORT")
+        layout.operator("rbs.export_unity_physics_only", text=_ui_text(context, "仅导出 .rbsb", "Export .rbsb Only"), icon="PHYSICS")
+        box = layout.box()
+        box.label(text=settings.unity_last_report_summary or _ui_text(context, "尚未验证", "Not validated"))
+        box.label(text=f"Errors {settings.unity_last_report_errors} · Warnings {settings.unity_last_report_warnings}")
+        if settings.unity_last_export_path:
+            box.label(text=settings.unity_last_export_path, icon="FILE")
+
+
 class AYARBS_PT_remove_all(bpy.types.Panel):
     bl_label = "Delete All"
     bl_idname = "AYARBS_PT_remove_all"
     bl_parent_id = "AYARBS_PT_panel"
-    bl_order = 6
+    bl_order = 8
     bl_options = {"DEFAULT_CLOSED"}
     bl_space_type = _PANEL_SPACE["bl_space_type"]
     bl_region_type = _PANEL_SPACE["bl_region_type"]

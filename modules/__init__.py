@@ -1,4 +1,4 @@
-"""Feature modules for Rigid Body Simulation v1.2.0."""
+"""Feature modules for Rigid Body Simulation v1.3.0."""
 
 from .core import *
 from .properties import *
@@ -8,6 +8,8 @@ from .bake import *
 from .frames import *
 from .colliders import *
 from .rotation_transfer import *
+from .unity_bridge import *
+from .gpu_solver import *
 from .panel import *
 from .registration import CLASSES, register, unregister
 

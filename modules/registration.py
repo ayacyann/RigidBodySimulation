@@ -59,6 +59,19 @@ from .rotation_transfer import (
     AYARBS_OT_remove_rotation_transfer,
     AYARBS_OT_remove_all_rotation_transfer,
 )
+from .unity_bridge import (
+    AYARBS_OT_validate_unity_bridge,
+    AYARBS_OT_export_unity_bridge,
+    AYARBS_OT_export_unity_physics_only,
+)
+from .gpu_solver import (
+    AYARBS_OT_gpu_toggle_preview,
+    AYARBS_OT_gpu_reset_state,
+    AYARBS_OT_gpu_bake_to_frames,
+    _rbs_gpu_load_pre,
+    dispose_gpu_caches,
+    stop_gpu_preview,
+)
 from .panel import (
     AYARBS_PT_panel,
     AYARBS_PT_bake,
@@ -67,6 +80,8 @@ from .panel import (
     AYARBS_PT_ik,
     AYARBS_PT_colliders,
     AYARBS_PT_rotation_transfer,
+    AYARBS_PT_gpu_solver,
+    AYARBS_PT_unity_bridge,
     AYARBS_PT_remove_all,
 )
 
@@ -108,6 +123,12 @@ CLASSES = (
     AYARBS_OT_remove_colliders,
     AYARBS_OT_remove_ik,
     AYARBS_OT_remove_ik_selected,
+    AYARBS_OT_validate_unity_bridge,
+    AYARBS_OT_export_unity_bridge,
+    AYARBS_OT_export_unity_physics_only,
+    AYARBS_OT_gpu_toggle_preview,
+    AYARBS_OT_gpu_reset_state,
+    AYARBS_OT_gpu_bake_to_frames,
     AYARBS_PT_panel,
     AYARBS_PT_bake,
     AYARBS_PT_chain,
@@ -115,6 +136,8 @@ CLASSES = (
     AYARBS_PT_ik,
     AYARBS_PT_colliders,
     AYARBS_PT_rotation_transfer,
+    AYARBS_PT_gpu_solver,
+    AYARBS_PT_unity_bridge,
     AYARBS_PT_remove_all,
 )
 
@@ -291,6 +314,8 @@ def register():
     bpy.types.Scene.rbs_settings = bpy.props.PointerProperty(type=AYARBS_Settings)
     if _rbs_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_rbs_load_pre)
+    if _rbs_gpu_load_pre not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(_rbs_gpu_load_pre)
     if _rbs_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_rbs_load_post)
     if _rbs_frame_change_post not in bpy.app.handlers.frame_change_post:
@@ -307,6 +332,8 @@ def register():
 
 
 def unregister():
+    stop_gpu_preview()
+    dispose_gpu_caches()
     _remove_own_handlers()
     _remove_scene_property()
     for cls in reversed(CLASSES):

@@ -1604,6 +1604,8 @@ def _rbs_frame_change_post(scene):
         # bake thread crashed Blender inside deg_graph_detect_cycles.
         _update_follow_transforms_for_bake(scene)
         return
+    if bool(getattr(getattr(scene, "rbs_settings", None), "gpu_preview_active", False)):
+        return
     if _rigid_body_cache_is_baked(scene):
         # A baked cache already contains body transforms and kinematic state.
         # Do not scan every object or touch any rigid-body property while
@@ -2295,6 +2297,8 @@ def _rbs_depsgraph_update_post(scene, _depsgraph):
     # A baked cache already contains the evaluated kinematic input. Skipping
     # anchor writes during preview prevents recursive depsgraph invalidation.
     if _rigid_body_cache_is_baked(scene):
+        return
+    if bool(getattr(getattr(scene, "rbs_settings", None), "gpu_preview_active", False)):
         return
     _update_dynamic_root_anchors()
     _sync_pending_initial_follow()
