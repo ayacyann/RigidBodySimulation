@@ -1,4 +1,4 @@
-"""Native GPU XPBD real-time rigid-body solver for Rigid Body Simulation v1.3.0.
+"""Native GPU XPBD real-time rigid-body solver for Rigid Body Simulation v1.3.1.
 
 Uses Blender's built-in ``gpu.compute.dispatch`` + ``GPUShaderCreateInfo`` +
 2D ``RGBA32F`` ``GPUTexture`` (Texel SoA packing, max 4 image bindings per
@@ -1949,7 +1949,7 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
 
 
 if bpy is not None:
-    from .core import DAMPED_FOLLOW_PREFIX, PREFIX, _ui_text
+    from .core import DAMPED_FOLLOW_PREFIX, PREFIX, _set_body_proxy_visibility, _ui_text
     from .unity_bridge import collect_armature_rbsb, resolve_target_armature
 
     def _is_xpbd_driver_constraint(con):
@@ -2087,10 +2087,12 @@ if bpy is not None:
             hs = drv.get("headSource", {})
             hkind = str(hs.get("kind", "NONE"))
             hbid = int(hs.get("bodyId", -1))
-            hoff = np.array(hs.get("localOffset", (0.0, 0.0, 0.0)), dtype=np.float32)
+            hoff_tuple = tuple(float(v) for v in hs.get("localOffset", (0.0, 0.0, 0.0)))
+            hoff_vec = Vector(hoff_tuple)
             ts = drv.get("tailSource", {})
             tbid = int(ts.get("bodyId", -1))
-            toff = np.array(ts.get("localOffset", (0.0, 0.0, 0.0)), dtype=np.float32)
+            toff_tuple = tuple(float(v) for v in ts.get("localOffset", (0.0, 0.0, 0.0)))
+            toff_vec = Vector(toff_tuple)
             clamp_d = drv.get("poseAngleClamp", {})
             clamp_en = bool(clamp_d.get("enabled", False))
             clamp_sw = float(clamp_d.get("maxSwingRad", math.pi))
@@ -2113,26 +2115,36 @@ if bpy is not None:
                 "rest_rel": rest_rel,
                 "rest_loc": rest_loc,
                 "rest_rot_arm": rest_rot_arm,
+                "rest_rot_mat": rest_rot_arm.to_matrix().to_4x4(),
                 "mode": mode,
                 "influence": inf,
                 "keep_conn": keep_conn,
                 "hkind": hkind,
                 "hbid": hbid,
-                "hoff": hoff,
+                "hoff_vec": hoff_vec,
+                "has_hoff": hoff_vec.length_squared > 1e-12,
                 "tbid": tbid,
-                "toff": toff,
+                "toff_vec": toff_vec,
+                "has_toff": toff_vec.length_squared > 1e-12,
                 "clamp_en": clamp_en,
                 "clamp_sw": clamp_sw,
                 "clamp_tw": clamp_tw,
                 "body_to_bone_rot": body_to_bone_rot,
             })
 
+        driven_names = {e["bname"] for e in driver_entries}
+        external_parent_names = tuple(sorted({
+            e["parent_name"] for e in driver_entries
+            if e["parent_name"] is not None and e["parent_name"] not in driven_names
+        }))
         return {
             "kin_entries": kin_entries,
             "all_body_entries": all_body_entries,
             "col_entries": col_entries,
             "driver_entries": driver_entries,
             "damped_anchor_bones": damped_anchor_bones,
+            "driven_names": driven_names,
+            "external_parent_names": external_parent_names,
         }
 
     def _read_bone_world_pose(arm_eval, bname, undriven_mats=None):
@@ -2289,6 +2301,36 @@ if bpy is not None:
 
         return state.reshape((-1, 4)), kin.reshape((-1, 4)), cols.reshape((-1, 4))
 
+    def _capture_fk_snapshot(arm_eval, cache):
+        """Capture lightweight armature-space parent transforms for deferred single-pass FK."""
+        arm_w = arm_eval.matrix_world
+        arm_w_inv = arm_w.inverted_safe()
+        arm_rot_inv = arm_w.decompose()[1].normalized().inverted()
+        eval_pbs = arm_eval.pose.bones
+        ext_parents = {}
+        for pname in cache["external_parent_names"]:
+            ppb = eval_pbs.get(pname)
+            if ppb is not None:
+                ext_parents[pname] = ppb.matrix.copy()
+        locs = {}
+        scales = {}
+        anim_quats = {}
+        for entry in cache["driver_entries"]:
+            bn = entry["bname"]
+            pb_e = eval_pbs.get(bn)
+            if pb_e is None:
+                continue
+            scales[bn] = pb_e.scale.copy()
+            if not entry["use_connect"]:
+                locs[bn] = pb_e.location.copy()
+            if entry["mode"] == "DAMPED_TRACK_ONLY":
+                anim_quats[bn] = (
+                    pb_e.rotation_quaternion.copy().normalized()
+                    if pb_e.rotation_mode == "QUATERNION"
+                    else pb_e.rotation_euler.to_quaternion().normalized()
+                )
+        return (arm_w_inv, arm_rot_inv, ext_parents, locs, scales, anim_quats)
+
     def _compute_driver_bone_poses(
         armature,
         arm_eval,
@@ -2297,22 +2339,48 @@ if bpy is not None:
         cache,
         prev_local_q=None,
         base_local_q=None,
+        fk_snapshot=None,
     ):
-        """Topological parent-first armature-space FK solver (scale-invariant, zero chain lag)."""
-        arm_w = arm_eval.matrix_world
-        arm_w_inv = arm_w.inverted_safe()
-        arm_rot_inv = arm_w.decompose()[1].normalized().inverted()
+        """Topological parent-first armature-space FK solver (C-level mathutils, zero np.cross)."""
+        if fk_snapshot is not None:
+            arm_w_inv, arm_rot_inv, ext_parents, snap_locs, snap_scales, snap_anim_q = fk_snapshot
+            eval_pbs = None
+        else:
+            arm_w = arm_eval.matrix_world
+            arm_w_inv = arm_w.inverted_safe()
+            arm_rot_inv = arm_w.decompose()[1].normalized().inverted()
+            eval_pbs = arm_eval.pose.bones
+            ext_parents = None
+            snap_locs = None
+            snap_scales = None
+            snap_anim_q = None
+
+        pos_list = body_pos.tolist()
+        rot_list = body_rot_xyzw.tolist()
+        n_bodies = len(pos_list)
         y_axis = Vector((0.0, 1.0, 0.0))
+        zero_v = Vector((0.0, 0.0, 0.0))
         ident_q = Quaternion((1.0, 0.0, 0.0, 0.0))
-        n_bodies = len(body_pos)
+        ident_m = Matrix.Identity(4)
+        vec_cls = Vector
+        quat_cls = Quaternion
+        lrs_fn = Matrix.LocRotScale
         solved_arm_mats = {}
         results = {}
 
         for entry in cache["driver_entries"]:
             bname = entry["bname"]
-            pb_eval = arm_eval.pose.bones.get(bname)
-            if pb_eval is None:
-                continue
+            if eval_pbs is not None:
+                pb_eval = eval_pbs.get(bname)
+                if pb_eval is None:
+                    continue
+                b_scale = pb_eval.scale
+            else:
+                b_scale = snap_scales.get(bname)
+                if b_scale is None:
+                    continue
+                pb_eval = None
+
             tbid = entry["tbid"]
             if tbid < 0 or tbid >= n_bodies:
                 continue
@@ -2321,12 +2389,15 @@ if bpy is not None:
             if pname is not None:
                 pmat = solved_arm_mats.get(pname)
                 if pmat is None:
-                    ppb = arm_eval.pose.bones.get(pname)
-                    pmat = ppb.matrix if ppb is not None else Matrix.Identity(4)
+                    if ext_parents is not None:
+                        pmat = ext_parents.get(pname, ident_m)
+                    else:
+                        ppb = eval_pbs.get(pname)
+                        pmat = ppb.matrix if ppb is not None else ident_m
                 if entry["inherit_rot"]:
                     m_base = pmat @ entry["rest_rel"]
                 else:
-                    m_base = Matrix.Translation(pmat @ entry["rest_loc"]) @ entry["rest_rot_arm"].to_matrix().to_4x4()
+                    m_base = Matrix.Translation(pmat @ entry["rest_loc"]) @ entry["rest_rot_mat"]
             else:
                 m_base = entry["rest_rel"]
 
@@ -2336,7 +2407,13 @@ if bpy is not None:
             mode = entry["mode"]
 
             write_loc = None
-            loc_local = Vector((0.0, 0.0, 0.0)) if entry["use_connect"] else pb_eval.location.copy()
+            if entry["use_connect"]:
+                loc_local = zero_v
+            elif snap_locs is not None:
+                loc_local = snap_locs[bname].copy()
+            else:
+                loc_local = pb_eval.location.copy()
+
             hbid = entry["hbid"]
             if (
                 not entry["keep_conn"]
@@ -2345,56 +2422,64 @@ if bpy is not None:
                 and 0 <= hbid < n_bodies
                 and mode in {"HEAD_LOC_TAIL_TRACK", "FULL_TRANSFORM"}
             ):
-                hp = body_pos[hbid] + _q_rot(body_rot_xyzw[hbid], entry["hoff"])
-                head_arm_tgt = arm_w_inv @ Vector((float(hp[0]), float(hp[1]), float(hp[2])))
+                hp_w = vec_cls(pos_list[hbid])
+                if entry["has_hoff"]:
+                    hr = rot_list[hbid]
+                    hp_w = hp_w + (quat_cls((hr[3], hr[0], hr[1], hr[2])) @ entry["hoff_vec"])
+                head_arm_tgt = arm_w_inv @ hp_w
                 raw_loc = m_base.inverted_safe() @ head_arm_tgt
                 loc_local = loc_local.lerp(raw_loc, inf)
                 write_loc = loc_local
 
-            head_arm = m_base @ loc_local
+            head_arm = m_base.translation if loc_local is zero_v else (m_base @ loc_local)
             prev_q = prev_local_q.get(bname) if prev_local_q is not None else None
+            tr = rot_list[tbid]
+            tq = quat_cls((tr[3], tr[0], tr[1], tr[2]))
 
             if mode in {"FULL_TRANSFORM", "ROTATION_ONLY"}:
-                rq = body_rot_xyzw[tbid]
-                bq = Quaternion((float(rq[3]), float(rq[0]), float(rq[1]), float(rq[2]))).normalized()
-                target_rot_arm = (arm_rot_inv @ bq @ entry["body_to_bone_rot"]).normalized()
+                tq.normalize()
+                target_rot_arm = (arm_rot_inv @ tq @ entry["body_to_bone_rot"]).normalized()
                 q_raw = (base_rot.inverted() @ target_rot_arm).normalized()
                 q_local = ident_q.slerp(q_raw, inf) if inf < 0.9999 else q_raw
             else:
-                tp = body_pos[tbid] + _q_rot(body_rot_xyzw[tbid], entry["toff"])
-                tail_arm = arm_w_inv @ Vector((float(tp[0]), float(tp[1]), float(tp[2])))
-                delta_arm = tail_arm - head_arm
-                if delta_arm.length < 1e-6:
+                tp_w = vec_cls(pos_list[tbid])
+                if entry["has_toff"]:
+                    tp_w = tp_w + (tq @ entry["toff_vec"])
+                delta_arm = (arm_w_inv @ tp_w) - head_arm
+                if delta_arm.length_squared < 1e-12:
                     q_local = prev_q.copy() if prev_q is not None else ident_q.copy()
                 else:
-                    dir_local = (base_rot.inverted() @ delta_arm).normalized()
+                    dir_local = base_rot.inverted() @ delta_arm
+                    dir_local.normalize()
                     if mode == "DAMPED_TRACK_ONLY":
-                        anim_q = (
-                            base_local_q.get(bname, ident_q).copy()
-                            if (base_local_q is not None and bname in base_local_q)
-                            else (
+                        if base_local_q is not None and bname in base_local_q:
+                            anim_q = base_local_q[bname].copy()
+                        elif snap_anim_q is not None and bname in snap_anim_q:
+                            anim_q = snap_anim_q[bname].copy()
+                        else:
+                            anim_q = (
                                 pb_eval.rotation_quaternion.copy().normalized()
                                 if pb_eval.rotation_mode == "QUATERNION"
                                 else pb_eval.rotation_euler.to_quaternion().normalized()
                             )
-                        )
-                        start_y = (anim_q @ y_axis).normalized()
+                        start_y = anim_q @ y_axis
+                        start_y.normalize()
                         if start_y.dot(dir_local) < -0.9995:
-                            fb = Vector((1.0, 0.0, 0.0)) if abs(start_y.x) < 0.9 else Vector((0.0, 0.0, 1.0))
-                            ax = start_y.cross(fb).normalized()
-                            q_delta = Quaternion(ax, math.pi)
+                            fb = vec_cls((1.0, 0.0, 0.0)) if abs(start_y.x) < 0.9 else vec_cls((0.0, 0.0, 1.0))
+                            q_delta = quat_cls(start_y.cross(fb).normalized(), math.pi)
                         else:
                             q_delta = start_y.rotation_difference(dir_local)
                         q_tgt = (q_delta @ anim_q).normalized()
                         q_local = anim_q.slerp(q_tgt, inf) if inf < 0.9999 else q_tgt
                     else:
                         if dir_local.y < -0.9995:
-                            fb_axis = Vector((1.0, 0.0, 0.0))
+                            fb_axis = vec_cls((1.0, 0.0, 0.0))
                             if prev_q is not None:
-                                px = Vector((prev_q.x, 0.0, prev_q.z))
-                                if px.length > 1e-4:
-                                    fb_axis = px.normalized()
-                            q_track = Quaternion(fb_axis, math.pi)
+                                px = vec_cls((prev_q.x, 0.0, prev_q.z))
+                                if px.length_squared > 1e-8:
+                                    px.normalize()
+                                    fb_axis = px
+                            q_track = quat_cls(fb_axis, math.pi)
                         else:
                             q_track = y_axis.rotation_difference(dir_local)
                         q_local = ident_q.slerp(q_track, inf) if inf < 0.9999 else q_track
@@ -2407,7 +2492,7 @@ if bpy is not None:
             if prev_local_q is not None:
                 prev_local_q[bname] = q_local.copy()
 
-            solved_arm_mats[bname] = m_base @ Matrix.LocRotScale(loc_local, q_local, pb_eval.scale)
+            solved_arm_mats[bname] = m_base @ lrs_fn(loc_local, q_local, b_scale)
             results[bname] = (q_local, write_loc)
 
         return results
@@ -2447,10 +2532,11 @@ if bpy is not None:
         finally:
             _SUPPRESS_BACKEND_CB = False
 
-    def _format_perf_summary(solve_ms, read_ms, bone_ms, total_ms, overlay_zero_readback=False):
+    def _format_perf_summary(solve_ms, read_ms, bone_ms, total_ms, overlay_zero_readback=False, single_pass=False):
         if overlay_zero_readback:
             return f"XPBD {total_ms:.2f}ms (解算 {solve_ms:.2f} | 零回读代理)"
-        return f"XPBD {total_ms:.2f}ms (解算 {solve_ms:.2f} | 回读 {read_ms:.2f} | 写骨 {bone_ms:.2f})"
+        suffix = " · 单遍" if single_pass else ""
+        return f"XPBD {total_ms:.2f}ms (解算 {solve_ms:.2f} | 回读 {read_ms:.2f} | 写骨 {bone_ms:.2f}{suffix})"
 
     def bake_gpu_xpbd_to_frames(context, armature, frame_start, frame_end, preroll=0, step=1, prefer_gpu=True):
         """Fast batch XPBD bake directly writing PoseBone F-Curves via ``foreach_set``."""
@@ -2613,6 +2699,10 @@ if bpy is not None:
 
             # Mute Bullet bone-driver constraints AND pause scene Bullet rigidbody_world (no double solve!)
             self.saved_rbw = _pause_bullet_world(scene)
+            self._proxies_auto_hidden = False
+            if bool(getattr(settings, "gpu_auto_hide_proxies", True)) and bool(getattr(settings, "bodies_visible", True)):
+                _set_body_proxy_visibility(self.armature_name, False)
+                self._proxies_auto_hidden = True
             self.muted = []
             for pb in armature.pose.bones:
                 for con in pb.constraints:
@@ -2632,6 +2722,14 @@ if bpy is not None:
             self.ema_bone_ms = 0.0
             self.ema_total_ms = 0.0
             self._has_perf = False
+            self.has_keyed_driven_bones = bool(self.keyed_bones & self.cache["driven_names"])
+            self._pending_async_pose = False
+            self._pending_fk_snapshot = None
+            self._pending_dt = 1.0 / 30.0
+            self._pending_solve_ms = 0.0
+            self._pending_dispatch_total_ms = 0.0
+            self._force_async_pipeline = False
+            self.async_flush_count = 0
 
             # Prebuild static GPU index batch for zero-readback overlay shader
             self.overlay_body_ids = []
@@ -2686,13 +2784,40 @@ if bpy is not None:
             self.prev_local_q.clear()
             self.base_local_q.clear()
             self.last_written_q.clear()
+            self._pending_async_pose = False
+            self._pending_fk_snapshot = None
             self.last_frame = int(scene.frame_current)
 
-        def apply_current_poses_to_armature(self, arm, depsgraph=None, dt=1.0 / 30.0, smoothing=0.0):
+        def _record_perf(self, settings, solve_ms, read_ms, bone_ms, total_ms, overlay_zero_readback=False, single_pass=False):
+            if not self._has_perf:
+                self.ema_solve_ms = solve_ms
+                self.ema_read_ms = read_ms
+                self.ema_bone_ms = bone_ms
+                self.ema_total_ms = total_ms
+                self._has_perf = True
+            else:
+                a = 0.25
+                self.ema_solve_ms = a * solve_ms + (1.0 - a) * self.ema_solve_ms
+                self.ema_read_ms = a * read_ms + (1.0 - a) * self.ema_read_ms
+                self.ema_bone_ms = a * bone_ms + (1.0 - a) * self.ema_bone_ms
+                self.ema_total_ms = a * total_ms + (1.0 - a) * self.ema_total_ms
+            settings.gpu_perf_summary = _format_perf_summary(
+                self.ema_solve_ms,
+                self.ema_read_ms,
+                self.ema_bone_ms,
+                self.ema_total_ms,
+                overlay_zero_readback=overlay_zero_readback,
+                single_pass=single_pass,
+            )
+
+        def apply_current_poses_to_armature(self, arm, depsgraph=None, dt=1.0 / 30.0, smoothing=0.0, fk_snapshot=None, tag_update=True):
             if arm is None or arm.pose is None:
                 return
-            dg = depsgraph if depsgraph is not None else bpy.context.evaluated_depsgraph_get()
-            arm_eval = arm.evaluated_get(dg)
+            if fk_snapshot is None:
+                dg = depsgraph if depsgraph is not None else bpy.context.evaluated_depsgraph_get()
+                arm_eval = arm.evaluated_get(dg)
+            else:
+                arm_eval = None
             b_poses = _compute_driver_bone_poses(
                 arm,
                 arm_eval,
@@ -2701,15 +2826,18 @@ if bpy is not None:
                 self.cache,
                 prev_local_q=self.prev_local_q,
                 base_local_q=self.base_local_q,
+                fk_snapshot=fk_snapshot,
             )
             sm = max(0.0, min(float(smoothing), 0.92))
             blend = 1.0 if sm <= 1e-4 else (1.0 - math.pow(sm, max(float(dt) * 30.0, 0.1)))
+            orig_pbs = arm.pose.bones
+            lw = self.last_written_q
             for bname, (q, wloc) in b_poses.items():
-                pb = arm.pose.bones.get(bname)
+                pb = orig_pbs.get(bname)
                 if pb is None:
                     continue
-                if blend < 0.9999 and bname in self.last_written_q:
-                    pq = self.last_written_q[bname]
+                if blend < 0.9999 and bname in lw:
+                    pq = lw[bname]
                     q_tgt = (-q) if q.dot(pq) < 0.0 else q
                     q_out = pq.slerp(q_tgt, blend).normalized()
                 else:
@@ -2717,10 +2845,40 @@ if bpy is not None:
                 if pb.rotation_mode != "QUATERNION":
                     pb.rotation_mode = "QUATERNION"
                 pb.rotation_quaternion = q_out
-                self.last_written_q[bname] = q_out.copy()
+                lw[bname] = q_out.copy()
                 if wloc is not None:
                     pb.location = wloc
-            arm.update_tag(refresh={"DATA"})
+            if tag_update:
+                arm.update_tag(refresh={"DATA"})
+
+        def flush_pending_async_pose(self, arm, scene, tag_update=False):
+            """Finish a deferred GPU frame inside frame_change_pre (single-pass CPU skinning)."""
+            if not self._pending_async_pose:
+                return False
+            self._pending_async_pose = False
+            snap = self._pending_fk_snapshot
+            self._pending_fk_snapshot = None
+            s = scene.rbs_settings
+            if str(s.gpu_preview_mode) != "LIVE_ARMATURE" or arm is None:
+                return False
+            t_read0 = time.perf_counter()
+            self.last_pos, self.last_rot = self.solver.read_poses()
+            self.readback_count += 1
+            read_ms = (time.perf_counter() - t_read0) * 1000.0
+            t_bone0 = time.perf_counter()
+            sm = float(getattr(s, "gpu_pose_smoothing", 0.0))
+            self.apply_current_poses_to_armature(
+                arm,
+                dt=self._pending_dt,
+                smoothing=sm,
+                fk_snapshot=snap,
+                tag_update=tag_update,
+            )
+            bone_ms = (time.perf_counter() - t_bone0) * 1000.0
+            self.async_flush_count += 1
+            total_ms = self._pending_dispatch_total_ms + read_ms + bone_ms
+            self._record_perf(s, self._pending_solve_ms, read_ms, bone_ms, total_ms, single_pass=True)
+            return True
 
         def rebuild_xpbd_params(self, settings):
             rebuilt = build_problem_from_rbsb(
@@ -2748,7 +2906,7 @@ if bpy is not None:
             self._gpu_overlay_batch = batch_for_shader(sh, "LINES", {"in_body_id": self.overlay_body_ids})
             return self._gpu_overlay_batch
 
-        def step_once(self, scene, dt, depsgraph=None, step_multiplier=1):
+        def step_once(self, scene, dt, depsgraph=None, step_multiplier=1, defer_readback=False):
             arm = bpy.data.objects.get(self.armature_name)
             if arm is None:
                 stop_gpu_preview()
@@ -2781,6 +2939,17 @@ if bpy is not None:
             solve_ms = (time.perf_counter() - t_solve0) * 1000.0
 
             preview_mode = str(s.gpu_preview_mode)
+            if defer_readback and preview_mode == "LIVE_ARMATURE":
+                # Single-pass playback: leave GPU running while viewport renders, apply in next frame_change_pre
+                self._pending_fk_snapshot = _capture_fk_snapshot(arm_eval, self.cache)
+                self._pending_dt = dt
+                self._pending_solve_ms = solve_ms
+                self._pending_dispatch_total_ms = (time.perf_counter() - t_start) * 1000.0
+                self._pending_async_pose = True
+                return
+
+            self._pending_async_pose = False
+            self._pending_fk_snapshot = None
             use_zero_readback = (
                 preview_mode == "GPU_OVERLAY_ONLY"
                 and isinstance(self.solver, BlenderGpuXpbdSolver)
@@ -2802,24 +2971,8 @@ if bpy is not None:
                 bone_ms = (time.perf_counter() - t_bone0) * 1000.0
 
             total_ms = (time.perf_counter() - t_start) * 1000.0
-            if not self._has_perf:
-                self.ema_solve_ms = solve_ms
-                self.ema_read_ms = read_ms
-                self.ema_bone_ms = bone_ms
-                self.ema_total_ms = total_ms
-                self._has_perf = True
-            else:
-                a = 0.25
-                self.ema_solve_ms = a * solve_ms + (1.0 - a) * self.ema_solve_ms
-                self.ema_read_ms = a * read_ms + (1.0 - a) * self.ema_read_ms
-                self.ema_bone_ms = a * bone_ms + (1.0 - a) * self.ema_bone_ms
-                self.ema_total_ms = a * total_ms + (1.0 - a) * self.ema_total_ms
-            s.gpu_perf_summary = _format_perf_summary(
-                self.ema_solve_ms,
-                self.ema_read_ms,
-                self.ema_bone_ms,
-                self.ema_total_ms,
-                overlay_zero_readback=use_zero_readback,
+            self._record_perf(
+                s, solve_ms, read_ms, bone_ms, total_ms, overlay_zero_readback=use_zero_readback
             )
 
         def reset(self, scene=None):
@@ -2833,6 +2986,16 @@ if bpy is not None:
                 self.last_pos = s_view[:, 0, :3].copy()
                 self.last_rot = s_view[:, 1, :].copy()
 
+        def sync_auto_hide_proxies(self, settings):
+            should_hide = bool(getattr(settings, "gpu_auto_hide_proxies", True))
+            user_visible = bool(getattr(settings, "bodies_visible", True))
+            if should_hide and user_visible:
+                _set_body_proxy_visibility(self.armature_name, False)
+                self._proxies_auto_hidden = True
+            elif self._proxies_auto_hidden:
+                _set_body_proxy_visibility(self.armature_name, user_visible)
+                self._proxies_auto_hidden = False
+
         def close(self):
             arm = bpy.data.objects.get(self.armature_name)
             if arm is not None and arm.pose is not None:
@@ -2843,6 +3006,11 @@ if bpy is not None:
                     if con is not None:
                         con.mute = orig
                 arm.update_tag(refresh={"DATA"})
+            if self._proxies_auto_hidden:
+                sc = bpy.data.scenes.get(self.scene_name)
+                user_visible = bool(getattr(getattr(sc, "rbs_settings", None), "bodies_visible", True))
+                _set_body_proxy_visibility(self.armature_name, user_visible)
+                self._proxies_auto_hidden = False
             _restore_bullet_world(self.saved_rbw)
             self.saved_rbw = None
             self._gpu_overlay_batch = None
@@ -2889,6 +3057,33 @@ if bpy is not None:
         gpu.state.line_width_set(2.0)
         batch.draw(sh)
 
+    def _gpu_frame_change_pre(scene, _depsgraph=None):
+        """Apply previously dispatched GPU poses BEFORE Blender skins meshes (single CPU pass)."""
+        global _IN_FRAME_HANDLER
+        ses = _ACTIVE_SESSION
+        if ses is None or _IN_FRAME_HANDLER or not ses._pending_async_pose:
+            return
+        if scene.name != ses.scene_name:
+            return
+        _IN_FRAME_HANDLER = True
+        try:
+            f = int(scene.frame_current)
+            df = f - ses.last_frame
+            scr = getattr(getattr(bpy, "context", None), "screen", None)
+            is_playing = bool(getattr(scr, "is_animation_playing", False)) or ses._force_async_pipeline
+            max_forward_step = 60 if is_playing else 24
+            if df < 0 or df > max_forward_step:
+                ses._pending_async_pose = False
+                ses._pending_fk_snapshot = None
+                return
+            if df == 0:
+                return
+            arm = bpy.data.objects.get(ses.armature_name)
+            if arm is not None:
+                ses.flush_pending_async_pose(arm, scene, tag_update=False)
+        finally:
+            _IN_FRAME_HANDLER = False
+
     def _gpu_frame_change_post(scene, depsgraph=None):
         global _IN_FRAME_HANDLER
         ses = _ACTIVE_SESSION
@@ -2907,7 +3102,7 @@ if bpy is not None:
                 stop_gpu_preview()
                 return
             scr = getattr(getattr(bpy, "context", None), "screen", None)
-            is_playing = bool(getattr(scr, "is_animation_playing", False))
+            is_playing = bool(getattr(scr, "is_animation_playing", False)) or ses._force_async_pipeline
             # Never snap back to rest on normal Drop-Frames playback (e.g. 60 fps viewed at 8 fps -> df=7..8!).
             # Only snap on backward scrub / timeline loop (df < 0) or an explicit large forward seek.
             max_forward_step = 60 if is_playing else 24
@@ -2920,7 +3115,16 @@ if bpy is not None:
             clamped_df = min(df, 12)
             step_dt = min(frame_dt * clamped_df, 0.2)
             sub_mult = min(clamped_df, 4)
-            ses.step_once(scene, step_dt, depsgraph=depsgraph, step_multiplier=sub_mult)
+            s = scene.rbs_settings
+            use_async = (
+                is_playing
+                and bool(getattr(s, "gpu_single_pass_playback", True))
+                and not ses.has_keyed_driven_bones
+                and str(s.gpu_preview_mode) == "LIVE_ARMATURE"
+            )
+            ses.step_once(
+                scene, step_dt, depsgraph=depsgraph, step_multiplier=sub_mult, defer_readback=use_async
+            )
         finally:
             _IN_FRAME_HANDLER = False
 
@@ -2967,6 +3171,8 @@ if bpy is not None:
             stop_gpu_preview(restore_backend_prop=False)
 
         _ACTIVE_SESSION = _LiveGpuSession(context, arm, prefer_gpu=True)
+        if _gpu_frame_change_pre not in bpy.app.handlers.frame_change_pre:
+            bpy.app.handlers.frame_change_pre.append(_gpu_frame_change_pre)
         if _gpu_frame_change_post not in bpy.app.handlers.frame_change_post:
             bpy.app.handlers.frame_change_post.append(_gpu_frame_change_post)
         if not bpy.app.background and _DRAW_HANDLE is None:
@@ -2982,6 +3188,8 @@ if bpy is not None:
     def stop_gpu_preview(restore_backend_prop=False):
         global _ACTIVE_SESSION, _DRAW_HANDLE, _LIVE_DRAG_TIMER_ACTIVE
         _LIVE_DRAG_TIMER_ACTIVE = False
+        if _gpu_frame_change_pre in bpy.app.handlers.frame_change_pre:
+            bpy.app.handlers.frame_change_pre.remove(_gpu_frame_change_pre)
         if _gpu_frame_change_post in bpy.app.handlers.frame_change_post:
             bpy.app.handlers.frame_change_post.remove(_gpu_frame_change_post)
         if _DRAW_HANDLE is not None:
@@ -3047,6 +3255,12 @@ if bpy is not None:
         ses = _ACTIVE_SESSION
         if ses is not None:
             ses.rebuild_xpbd_params(settings)
+
+    def on_gpu_auto_hide_proxies_updated(settings, _context):
+        ses = _ACTIVE_SESSION
+        if ses is not None:
+            ses.sync_auto_hide_proxies(settings)
+            _tag_all_view3d_redraw()
 
     def _rbs_gpu_load_pre(_dummy):
         stop_gpu_preview(restore_backend_prop=False)

@@ -167,7 +167,7 @@ def main():
 
         doc = json.loads(rbsb_path.read_text(encoding="utf-8"))
         assert doc["schemaVersion"] == "1.0.0"
-        assert doc["exporter"]["pluginVersion"] == "1.3.0"
+        assert doc["exporter"]["pluginVersion"] == "1.3.2"
         assert doc["space"]["alreadyConvertedToUnity"] is False
         assert doc["linkedModel"]["relativePath"] == "HeroRig.glb"
         assert doc["linkedModel"]["format"] == "GLTF"

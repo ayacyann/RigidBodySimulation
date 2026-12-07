@@ -1,4 +1,4 @@
-"""Unity GPU bridge exporter for Rigid Body Simulation v1.3.0.
+"""Unity GPU bridge exporter for Rigid Body Simulation v1.3.1.
 
 Exports sidecar ``.rbsb`` (UTF-8 JSON conforming to ``rbsb.schema.json`` v1.0.0)
 plus optional 16-byte aligned little-endian ``.rbsb.bin`` binary payload and
@@ -21,7 +21,7 @@ from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 
 RBSB_SCHEMA_VERSION = "1.0.0"
-RBSB_PLUGIN_VERSION = "1.3.0"
+RBSB_PLUGIN_VERSION = "1.3.2"
 RBSB_BINARY_MAGIC = b"RBSB"
 RBSB_BINARY_VERSION = 1
 

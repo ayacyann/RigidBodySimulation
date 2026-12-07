@@ -177,13 +177,22 @@ _PROPERTY_TOOLTIPS = {
     "Sample and write one keyframe every N frames": "采样步长：每隔 N 帧采样并写入一次关键帧。",
     "Copy the active action to a new action before baking so original keyframes stay untouched": "烘焙到新动作：先复制当前 Action 再写入烘焙关键帧，保留原始动画不被修改。",
     "Number of preroll settle frames inserted before the scene start frame": "预热帧数：在场景起始帧之前预留的物理自然下垂帧数（支持负帧）。",
+    "Temporal quaternion smoothing for live GPU preview (0 = raw physics, higher = smoother)": "实时姿态平滑：对 GPU 预览骨骼旋转做帧率无关球面插值滤波（0 = 原始物理，越大越顺滑）。",
+    "Automatically hide frozen Bullet body proxy meshes while XPBD (GPU) preview is active, and restore when switching back": "GPU 预览时自动隐藏静止的白色 Bullet 刚体代理网格，切回 Bullet (CPU) 时按原设置自动恢复。",
+    "Pipeline GPU readback into frame_change_pre during playback to eliminate double CPU armature skinning and overlap GPU compute with viewport draw": "播放单遍加速：动画播放时将 GPU 求解与视口渲染异步重叠，并在下一帧求值前写骨，避免每帧重复计算两遍 CPU 蒙皮（暂停拖帧时自动保持严格同帧）。",
     # Collapsible sub-panel headers (English -> Chinese)
+    "Solver & Preview": "解算与预览",
     "Rigid-Body Cache Bake": "刚体缓存烘焙",
+    "Bake & Keyframes": "烘焙输出",
     "Rigid-Body Bone Chain": "骨骼链刚体",
     "Damped Follow": "阻尼跟随",
     "IK Bone Chain": "IK骨骼链",
     "Bone Colliders": "骨骼碰撞体",
     "Rotation Transfer": "旋转传递",
+    "Auxiliary Rig Constraints": "辅助骨骼约束",
+    "GPU XPBD Solver": "GPU XPBD 解算器",
+    "Unity GPU Bridge": "Unity 桥接",
+    "Cleanup & Delete": "批量清理",
     "Delete All": "删除所有",
 }
 

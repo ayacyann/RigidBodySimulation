@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Rigid Body Simulation",
     "author": "ayacyann",
-    "version": (1, 3, 0),
+    "version": (1, 3, 2),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > 刚体模拟 (Rigid Body Simulation)",
     "description": "Create rigid-body simulation proxies for selected pose bones",

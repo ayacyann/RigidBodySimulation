@@ -64,6 +64,15 @@ from .unity_bridge import (
     AYARBS_OT_export_unity_bridge,
     AYARBS_OT_export_unity_physics_only,
 )
+from .unity_livelink import (
+    AYARBS_OT_unity_livelink_toggle,
+    AYARBS_OT_unity_livelink_push_full,
+    AYARBS_OT_unity_livelink_push_patch,
+    _rbs_livelink_depsgraph_post,
+    _rbs_livelink_frame_change_post,
+    _rbs_livelink_load_pre,
+    stop_livelink_server,
+)
 from .gpu_solver import (
     AYARBS_OT_gpu_toggle_preview,
     AYARBS_OT_gpu_reset_state,
@@ -74,13 +83,11 @@ from .gpu_solver import (
 )
 from .panel import (
     AYARBS_PT_panel,
-    AYARBS_PT_bake,
+    AYARBS_PT_solver,
     AYARBS_PT_chain,
-    AYARBS_PT_damped_follow,
-    AYARBS_PT_ik,
     AYARBS_PT_colliders,
-    AYARBS_PT_rotation_transfer,
-    AYARBS_PT_gpu_solver,
+    AYARBS_PT_rig_tools,
+    AYARBS_PT_bake,
     AYARBS_PT_unity_bridge,
     AYARBS_PT_remove_all,
 )
@@ -126,19 +133,29 @@ CLASSES = (
     AYARBS_OT_validate_unity_bridge,
     AYARBS_OT_export_unity_bridge,
     AYARBS_OT_export_unity_physics_only,
+    AYARBS_OT_unity_livelink_toggle,
+    AYARBS_OT_unity_livelink_push_full,
+    AYARBS_OT_unity_livelink_push_patch,
     AYARBS_OT_gpu_toggle_preview,
     AYARBS_OT_gpu_reset_state,
     AYARBS_OT_gpu_bake_to_frames,
     AYARBS_PT_panel,
-    AYARBS_PT_bake,
+    AYARBS_PT_solver,
     AYARBS_PT_chain,
-    AYARBS_PT_damped_follow,
-    AYARBS_PT_ik,
     AYARBS_PT_colliders,
-    AYARBS_PT_rotation_transfer,
-    AYARBS_PT_gpu_solver,
+    AYARBS_PT_rig_tools,
+    AYARBS_PT_bake,
     AYARBS_PT_unity_bridge,
     AYARBS_PT_remove_all,
+)
+
+# Panel IDs retired in v1.3.1 so hot-upgrading from v1.3.0 inside a running
+# Blender session never leaves stale ghost sub-panels behind.
+_RETIRED_PANEL_NAMES = (
+    "AYARBS_PT_damped_follow",
+    "AYARBS_PT_ik",
+    "AYARBS_PT_rotation_transfer",
+    "AYARBS_PT_gpu_solver",
 )
 
 
@@ -234,6 +251,11 @@ def _remove_own_handlers():
                     pass
 
     try:
+        stop_livelink_server()
+    except (AttributeError, RuntimeError, ValueError, OSError):
+        pass
+
+    try:
         cancel_active_frames_bake(revert=False)
     except (AttributeError, RuntimeError, ValueError):
         pass
@@ -287,6 +309,13 @@ def _unregister_own_stale_classes():
     _unregister_translations()
     _remove_scene_property()
     _remove_own_handlers()
+    for legacy_name in _RETIRED_PANEL_NAMES:
+        registered = getattr(bpy.types, legacy_name, None)
+        if registered is not None and _is_own_class(registered):
+            try:
+                bpy.utils.unregister_class(registered)
+            except (RuntimeError, TypeError, ValueError):
+                pass
     for cls in reversed(CLASSES):
         if not cls.__name__.startswith("AYARBS_"):
             continue
@@ -316,14 +345,20 @@ def register():
         bpy.app.handlers.load_pre.append(_rbs_load_pre)
     if _rbs_gpu_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_rbs_gpu_load_pre)
+    if _rbs_livelink_load_pre not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(_rbs_livelink_load_pre)
     if _rbs_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_rbs_load_post)
     if _rbs_frame_change_post not in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.append(_rbs_frame_change_post)
+    if _rbs_livelink_frame_change_post not in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.append(_rbs_livelink_frame_change_post)
     if _update_static_ik_helpers not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_update_static_ik_helpers)
     if _rbs_depsgraph_update_post not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_rbs_depsgraph_update_post)
+    if _rbs_livelink_depsgraph_post not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(_rbs_livelink_depsgraph_post)
     _rbs_load_post(None)
     try:
         bpy.app.timers.register(_rbs_deferred_repair, first_interval=0.1)
@@ -332,10 +367,18 @@ def register():
 
 
 def unregister():
+    stop_livelink_server()
     stop_gpu_preview()
     dispose_gpu_caches()
     _remove_own_handlers()
     _remove_scene_property()
+    for legacy_name in _RETIRED_PANEL_NAMES:
+        registered = getattr(bpy.types, legacy_name, None)
+        if registered is not None and _is_own_class(registered):
+            try:
+                bpy.utils.unregister_class(registered)
+            except (RuntimeError, TypeError, ValueError):
+                pass
     for cls in reversed(CLASSES):
         if not cls.__name__.startswith("AYARBS_"):
             continue

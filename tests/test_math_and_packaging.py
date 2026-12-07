@@ -66,6 +66,9 @@ class StaticInvariantTests(unittest.TestCase):
             "rbs.validate_unity_bridge",
             "rbs.export_unity_bridge",
             "rbs.export_unity_physics_only",
+            "rbs.unity_livelink_toggle",
+            "rbs.unity_livelink_push_full",
+            "rbs.unity_livelink_push_patch",
             "rbs.gpu_toggle_preview",
             "rbs.gpu_reset_state",
             "rbs.gpu_bake_to_frames",
@@ -83,6 +86,10 @@ class StaticInvariantTests(unittest.TestCase):
             "unity_last_report_errors",
             "unity_last_report_warnings",
             "unity_last_export_path",
+            "unity_ll_active",
+            "unity_ll_clients",
+            "unity_ll_rev",
+            "unity_ll_status",
             "gpu_preview_active",
             "gpu_active_backend",
             "gpu_perf_summary",
@@ -93,10 +100,37 @@ class StaticInvariantTests(unittest.TestCase):
 
     def test_top_panel_exposes_live_solver_backend_selector(self) -> None:
         panel_src = (MODULES_DIR / "panel.py").read_text(encoding="utf-8")
-        top_section = panel_src.split("class AYARBS_PT_bake")[0]
+        top_section = panel_src.split("class AYARBS_PT_panel")[1].split("class AYARBS_PT_solver")[0]
         self.assertIn('prop(settings, "solver_backend"', top_section)
+        # Ensure solver_backend & reset_body_positions are never duplicated across panels
+        self.assertEqual(panel_src.count('"solver_backend"'), 1, "solver_backend control should appear only once")
+        self.assertEqual(panel_src.count('"rbs.reset_body_positions"'), 1, "reset_body_positions should not be duplicated")
         props_src = (MODULES_DIR / "properties.py").read_text(encoding="utf-8")
         self.assertNotIn("XPBD_CPU", props_src, "Slow XPBD (CPU) option must not be exposed in UI")
+
+    def test_all_subpanel_labels_have_chinese_translations_and_unique_orders(self) -> None:
+        tree = ast.parse((MODULES_DIR / "panel.py").read_text(encoding="utf-8"))
+        core_src = (MODULES_DIR / "core.py").read_text(encoding="utf-8")
+        orders = []
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef) or not node.name.startswith("AYARBS_PT_"):
+                continue
+            if node.name == "AYARBS_PT_panel":
+                continue
+            label = None
+            order = None
+            for stmt in node.body:
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    if stmt.targets[0].id == "bl_label" and isinstance(stmt.value, ast.Constant):
+                        label = stmt.value.value
+                    elif stmt.targets[0].id == "bl_order" and isinstance(stmt.value, ast.Constant):
+                        order = stmt.value.value
+            self.assertIsNotNone(label, f"{node.name} missing bl_label")
+            self.assertIsNotNone(order, f"{node.name} missing bl_order")
+            self.assertIn(f'"{label}":', core_src, f"Sub-panel label '{label}' missing Chinese translation in core.py")
+            orders.append(order)
+        self.assertEqual(sorted(orders), list(range(len(orders))), f"bl_order must be contiguous 0..N-1, got {orders}")
+        self.assertEqual(len(orders), 7, f"Expected 7 cohesive child panels, got {len(orders)}")
 
     def test_extension_translation_domain_never_bl_ext(self) -> None:
         src = (MODULES_DIR / "registration.py").read_text(encoding="utf-8")
@@ -118,7 +152,7 @@ class PureMathHelperTests(unittest.TestCase):
     def test_build_release_generates_and_verifies_four_archives(self) -> None:
         manifest_text = (REPO_ROOT / "blender_manifest.toml").read_text(encoding="utf-8")
         expected_version, _ = build_release._manifest_values(manifest_text)
-        self.assertEqual(expected_version, "1.3.0")
+        self.assertEqual(expected_version, "1.3.2")
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
             archives = build_release.build(["4.2", "5.2"], out_dir, verify=True)
@@ -235,6 +269,171 @@ class UnityBridgePureHelperTests(unittest.TestCase):
         self.assertIn("DANGLING_JOINT_BODY", codes)
         self.assertIn("TINY_MASS", codes)
         self.assertIn("INITIAL_OVERLAP", codes)
+
+
+class UnityLiveLinkPureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("rbs_unity_livelink_pure", MODULES_DIR / "unity_livelink.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls.ll = mod
+
+    def test_rfc6455_accept_key_and_mask_roundtrip(self) -> None:
+        ll = self.ll
+        # RFC 6455 Section 1.3 canonical test vector
+        self.assertEqual(
+            ll.compute_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        )
+        raw_req = (
+            b"GET / HTTP/1.1\r\n"
+            b"Host: 127.0.0.1:28741\r\n"
+            b"Upgrade: websocket\r\n"
+            b"Connection: keep-alive, Upgrade\r\n"
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            b"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        hdrs = ll.parse_http_upgrade_request(raw_req)
+        self.assertEqual(hdrs["sec-websocket-key"], "dGhlIHNhbXBsZSBub25jZQ==")
+        resp = ll.build_ws_upgrade_response(hdrs["sec-websocket-key"])
+        self.assertIn(b"101 Switching Protocols", resp)
+        self.assertIn(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", resp)
+
+        key = b"\x37\xfa\x21\x3d"
+        for size in (0, 1, 3, 4, 7, 130, 70000):
+            data = bytes((i * 31) & 0xFF for i in range(size))
+            masked = ll.xor_mask_bytes(data, key)
+            self.assertEqual(ll.xor_mask_bytes(masked, key), data)
+
+    def test_snapshot_diff_and_topology_escalation(self) -> None:
+        ll = self.ll
+        base_payload = {
+            "worldSettings": {"gravity": [0, 0, -9.81], "substepsPerFrame": 10, "solverIterations": 1,
+                              "xpbdParams": {"linStiffnessScale": 1.0, "angStiffnessScale": 0.005, "dampingScale": 1.0, "inertiaInflation": 0.25}},
+            "skeleton": {"bones": [{"index": 0, "name": "B0", "parentIndex": -1}]},
+            "chains": [{"chainId": "c0", "followStrength": 0.5, "collisionMask": 524288,
+                        "uiParams": {"springStiffnessUi": 10.0, "springDampingUi": 7.5, "angularSpringScale": 1.0, "useAngleLimit": True}}],
+            "bodies": [{"id": 0, "name": "Body0", "boneIndex": 0, "chainIndex": 0, "motionType": "DYNAMIC",
+                        "shape": {"type": "BOX"}, "mass": 0.5, "linearDamping": 0.85, "angularDamping": 0.45,
+                        "friction": 0.5, "restitution": 0.0, "followStrength": 0.5,
+                        "collisionLayerMask": 524288, "collisionCollideMask": 524288}],
+            "colliders": [],
+            "joints": [],
+        }
+        s1 = ll.extract_param_snapshot(base_payload)
+        self.assertEqual(ll.diff_param_snapshots(s1, s1), ("NONE", None))
+
+        mod_payload = {**base_payload, "bodies": [{**base_payload["bodies"][0], "mass": 0.9}]}
+        s2 = ll.extract_param_snapshot(mod_payload)
+        kind, patch = ll.diff_param_snapshots(s1, s2)
+        self.assertEqual(kind, "PATCH_PARAMS")
+        self.assertEqual(len(patch["bodyPatches"]), 1)
+        self.assertEqual(patch["bodyPatches"][0]["mask"], ll.BODY_MASK_MASS)
+
+        # Adding a body changes topologyHash -> automatic FULL_SYNC escalation
+        topo_payload = {**base_payload, "bodies": [base_payload["bodies"][0], {**base_payload["bodies"][0], "id": 1, "name": "Body1"}]}
+        s3 = ll.extract_param_snapshot(topo_payload)
+        self.assertEqual(ll.diff_param_snapshots(s1, s3)[0], "FULL_SYNC")
+
+    def test_dirty_tracker_four_strategies_and_anti_echo(self) -> None:
+        ll = self.ll
+        t = ll.LiveLinkDirtyTracker(strategy=ll.STRATEGY_DEBOUNCED_DIFF, debounce_ms=50)
+        t.mark_dirty(now=1.00)
+        self.assertFalse(t.should_flush_params(now=1.02))
+        self.assertTrue(t.should_flush_params(now=1.06))
+
+        # Bounded wait during continuous drag
+        t.mark_dirty(now=2.00)
+        t.mark_dirty(now=2.04)
+        t.mark_dirty(now=2.08)
+        t.mark_dirty(now=2.11)
+        self.assertTrue(t.should_flush_params(now=2.11))
+
+        # ON_RELEASE_COMMIT waits >= 180 ms
+        t.configure(strategy=ll.STRATEGY_ON_RELEASE_COMMIT, debounce_ms=50)
+        t.reset()
+        t.mark_dirty(now=3.00)
+        self.assertFalse(t.should_flush_params(now=3.12))
+        self.assertTrue(t.should_flush_params(now=3.20))
+
+        # MANUAL_ONLY never auto-flushes
+        t.configure(strategy=ll.STRATEGY_MANUAL_ONLY)
+        t.mark_dirty(now=4.00)
+        self.assertFalse(t.should_flush_params(now=10.00))
+
+        # Anti-echo clears dirty flag and advances revision
+        snap = {"topologyHash": "abc", "world": {}, "chains": {}, "bodies": {}, "joints": {}, "colliders": {}}
+        t.record_applied_snapshot(snap, rev=9)
+        self.assertEqual(t.rev, 9)
+        self.assertFalse(t._dirty)
+
+    def test_pose_delta_filtering(self) -> None:
+        ll = self.ll
+        p0 = [
+            {"index": 0, "name": "Root", "pos": [0.0, 0.0, 0.0], "rot": [1.0, 0.0, 0.0, 0.0]},
+            {"index": 1, "name": "Head", "pos": [0.0, 0.0, 0.5], "rot": [1.0, 0.0, 0.0, 0.0]},
+        ]
+        p1 = [
+            {"index": 0, "name": "Root", "pos": [0.0001, 0.0, 0.0], "rot": [1.0, 0.0, 0.0, 0.0]},
+            {"index": 1, "name": "Head", "pos": [0.0, 0.0, 0.52], "rot": [1.0, 0.0, 0.0, 0.0]},
+        ]
+        is_full, delta = ll.diff_pose_snapshot(p0, p1)
+        self.assertFalse(is_full)
+        self.assertEqual([b["name"] for b in delta], ["Head"])
+
+    def test_loopback_ws_server_fragmentation_and_ping_pong(self) -> None:
+        import base64
+        import json
+        import os
+        import socket
+
+        ll = self.ll
+        srv = ll.RbsWebSocketServer(host="127.0.0.1", port=0)
+        srv.start()
+        try:
+            sock = socket.create_connection(("127.0.0.1", srv.bound_port), timeout=2.0)
+            sock.settimeout(2.0)
+            try:
+                key = base64.b64encode(os.urandom(16)).decode("ascii")
+                sock.sendall((
+                    f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{srv.bound_port}\r\n"
+                    f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii"))
+                hdr, tail = ll.read_http_handshake(sock)
+                self.assertIn(b"101 Switching Protocols", hdr)
+                leftover = bytearray(tail)
+
+                # Send fragmented JSON text message with an interleaved Ping frame!
+                payload = json.dumps({"type": "HELLO", "engineName": "Tuanjie", "engineVersion": "2022.3.62t16"}).encode("utf-8")
+                mid = len(payload) // 2
+                sock.sendall(ll.encode_ws_frame(ll.WS_OPCODE_TEXT, payload[:mid], fin=False, mask=True))
+                sock.sendall(ll.encode_ws_frame(ll.WS_OPCODE_PING, b"hi", fin=True, mask=True))
+                sock.sendall(ll.encode_ws_frame(ll.WS_OPCODE_CONT, payload[mid:], fin=True, mask=True))
+
+                fin, op, pong = ll._read_single_frame(sock, leftover, require_mask=False)
+                self.assertTrue(fin)
+                self.assertEqual(op, ll.WS_OPCODE_PONG)
+                self.assertEqual(pong, b"hi")
+
+                ev1 = srv.inbox.get(timeout=2.0)
+                self.assertEqual(ev1[0], "CONNECTED")
+                ev2 = srv.inbox.get(timeout=2.0)
+                self.assertEqual(ev2[0], "MESSAGE")
+                self.assertEqual(ev2[2]["engineName"], "Tuanjie")
+
+                # Server broadcast round-trip
+                self.assertEqual(srv.broadcast_json({"type": "WELCOME", "rev": 1}), 1)
+                fin, op, msg_raw = ll._read_single_frame(sock, leftover, require_mask=False)
+                self.assertEqual(op, ll.WS_OPCODE_TEXT)
+                self.assertEqual(json.loads(msg_raw.decode("utf-8"))["type"], "WELCOME")
+            finally:
+                sock.close()
+        finally:
+            srv.stop()
 
 
 if __name__ == "__main__":

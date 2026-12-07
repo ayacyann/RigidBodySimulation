@@ -334,14 +334,27 @@ def main():
         assert bpy.ops.rbs.add_colliders() == {"FINISHED"}
         return sc, ao, bnames
 
-    # 8a. Rest static continuity + live backend switching + Bullet auto-pause + zero-readback overlay
+    # 8a. Rest static continuity + live backend switching + Bullet auto-pause + auto-hide proxies + zero-readback overlay
     sc_s, arm_s, hnames = _build_5bone_hair()
     rs = sc_s.rbs_settings
     assert sc_s.rigidbody_world is not None and sc_s.rigidbody_world.enabled is True
-    # Live dropdown switch to XPBD_GPU automatically starts preview & pauses Bullet
+    body_proxies = [
+        o for o in bpy.data.objects
+        if o.get("rbs_generated") and o.get("rbs_armature") == arm_s.name and o.get("rbs_kind") == "BODY"
+    ]
+    assert body_proxies and all(not o.hide_viewport for o in body_proxies), "Expected visible Bullet proxies before GPU start"
+    assert rs.gpu_auto_hide_proxies is True
+    # Live dropdown switch to XPBD_GPU automatically starts preview, pauses Bullet & hides frozen white proxies
     rs.solver_backend = "XPBD_GPU"
     assert rs.gpu_preview_active is True, "Switching solver_backend did not start live XPBD preview"
     assert sc_s.rigidbody_world.enabled is False, "Bullet rigidbody_world was NOT paused during XPBD preview"
+    assert all(o.hide_viewport for o in body_proxies), "Expected frozen Bullet proxies auto-hidden during GPU preview"
+    assert rs.bodies_visible is True, "Auto-hiding must not overwrite user's bodies_visible preference"
+    # Unchecking gpu_auto_hide_proxies mid-preview restores proxy visibility immediately
+    rs.gpu_auto_hide_proxies = False
+    assert all(not o.hide_viewport for o in body_proxies), "Unchecking gpu_auto_hide_proxies did not restore proxies"
+    rs.gpu_auto_hide_proxies = True
+    assert all(o.hide_viewport for o in body_proxies), "Re-enabling gpu_auto_hide_proxies did not re-hide proxies"
     dt_rest, dr_rest, _ = _measure_chain_continuity(arm_s, hnames[1:], range(1, 13))
     assert dt_rest < 0.002 and dr_rest < 1.0, f"Static rest chain jittered: dt={dt_rest:.4f}m dr={dr_rest:.2f}deg"
     assert rs.gpu_perf_summary, "Expected non-empty gpu_perf_summary after stepping"
@@ -370,10 +383,30 @@ def main():
     sc_s.frame_set(18)
     assert np.all(np.isfinite(gs._ACTIVE_SESSION.last_pos))
 
-    # Switch back to BULLET_CPU restores Bullet world, constraints & bone poses
+    # Exercise async single-pass playback pipeline (dispatch in post, readback+write in pre)
+    ses_s._force_async_pipeline = True
+    dt_ap, dr_ap, _ = _measure_chain_continuity(arm_s, hnames[1:], range(18, 26))
+    assert ses_s.async_flush_count >= 6, f"Expected >= 6 single-pass pre-frame flushes, got {ses_s.async_flush_count}"
+    assert "单遍" in rs.gpu_perf_summary, f"Expected single-pass perf tag, got: {rs.gpu_perf_summary}"
+    assert dt_ap < 0.01 and dr_ap < 4.0, f"Single-pass pipeline jittered on static rig: dt={dt_ap:.4f} dr={dr_ap:.2f}"
+    # Backward jump clears pending async pose cleanly
+    sc_s.frame_set(1)
+    assert ses_s._pending_async_pose is False
+    ses_s._force_async_pipeline = False
+
+    # Switch back to BULLET_CPU restores Bullet world, proxy visibility, constraints & bone poses
     rs.solver_backend = "BULLET_CPU"
     assert rs.gpu_preview_active is False and gs._ACTIVE_SESSION is None
     assert sc_s.rigidbody_world.enabled is True, "Bullet rigidbody_world was NOT restored on switch to BULLET_CPU"
+    assert all(not o.hide_viewport for o in body_proxies), "Bullet proxies were NOT restored on switch back to BULLET_CPU"
+    # Verify v1.3.1 panel registration (7 cohesive child panels, no retired ghost panels)
+    for pid in (
+        "AYARBS_PT_panel", "AYARBS_PT_solver", "AYARBS_PT_chain", "AYARBS_PT_colliders",
+        "AYARBS_PT_rig_tools", "AYARBS_PT_bake", "AYARBS_PT_unity_bridge", "AYARBS_PT_remove_all",
+    ):
+        assert hasattr(bpy.types, pid), f"Expected panel {pid} registered"
+    for retired in ("AYARBS_PT_damped_follow", "AYARBS_PT_ik", "AYARBS_PT_rotation_transfer", "AYARBS_PT_gpu_solver"):
+        assert not hasattr(bpy.types, retired), f"Retired panel {retired} should not be registered"
     for bn in hnames[1:]:
         pb_chk = arm_s.pose.bones[bn]
         assert abs(pb_chk.rotation_quaternion.w) > 0.9999, f"Bone {bn} pose not restored on stop"
