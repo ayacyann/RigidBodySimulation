@@ -1,6 +1,20 @@
-"""v1.1.3 feature module; class bodies are kept behavior-compatible."""
+"""v1.2.0 feature module for rigid-body bone chains, angle limits, and presets."""
+import json
+from pathlib import Path
+
 from .core import *
 
+try:
+    from bpy_extras.io_utils import ExportHelper as _ExportHelper
+    from bpy_extras.io_utils import ImportHelper as _ImportHelper
+except ImportError:  # pragma: no cover - outside Blender
+    class _ExportHelper:
+        filepath: StringProperty(subtype="FILE_PATH")
+
+    class _ImportHelper:
+        filepath: StringProperty(subtype="FILE_PATH")
+
+_PRESET_SCHEMA_VERSION = 1
 _MULTI_BUILD_DISPATCH = False
 _BUILD_CHAIN_OVERRIDE = None
 
@@ -189,130 +203,178 @@ class AYARBS_OT_build_chain(bpy.types.Operator):
             initial_body_matrices[pb.name] = body_matrix
         initial_anchor_matrix.translation = root_tail
         _ensure_world()
-        # Operators that create rigid bodies require Object mode.  Replace only
-        # proxies overlapping this chain; unrelated chains remain simulated.
-        bpy.ops.object.mode_set(mode="OBJECT")
-        _remove_constraint_rigid_bodies()
-        _remove_chain_for_build(arm, chain, root_bone)
-        # Normalize proxies from older builds as well, so adding a new chain cannot
-        # leave this armature's proxies untagged.  Existing proxies keep their own
-        # layers: the panel selection applies to the chain being created, which is
-        # what lets two chains sit on different layers and ignore each other.
-        _normalize_body_collision_masks(arm.name)
-        root_coll, body_coll, _collider_coll = physics_collections()
-        anchor = _make_anchor(arm, root_bone, body_coll, initial_anchor_matrix)
-        anchor["rbs_chain_id"] = chain_id
-        anchor["rbs_initial_follow_pending"] = True
-        anchor["rbs_initial_follow_frame"] = int(current_frame)
-        anchor["rbs_sync_anchor_matrix"] = _flatten_matrix(anchor.matrix_world)
-        existing_ik_bones = _generated_ik_chain_bones(arm)
-        bodies = []
-        driver_targets = []
-        chain_layers = _collision_layers_from_settings(settings)
-        for index, pb in enumerate(chain):
-            # Dynamic bodies use the layers selected on the panel (the last layer
-            # by default).  The linked rigid-body constraints disable neighbor
-            # collisions, while the configured body length keeps the remaining
-            # chain segments from overlapping.
-            mask = chain_layers
-            body = _make_body_proxy(
-                arm, pb, settings.chain_radius, settings.body_length_scale, body_coll, mask,
-                settings.mass, settings.linear_damping, settings.angular_damping,
-                initial_body_matrices.get(pb.name),
-            )
-            body["rbs_chain_id"] = chain_id
-            body["rbs_initial_follow_pending"] = True
-            body["rbs_initial_follow_frame"] = int(current_frame)
-            bodies.append(body)
-            targets = _make_body_driver_targets(body, arm, pb, body["rbs_full_length"], body_coll)
-            for target in targets:
-                target["rbs_chain_id"] = chain_id
-            driver_targets.append(targets)
-        # Anchor-to-first spring uses follow_strength as the user-facing
-        # damping-follow control.  A zero value still leaves a small spring so
-        # the chain remains connected to the animated root.
-        follow = max(settings.follow_strength, 0.01)
-        if bodies:
-            # The proxy is centered on its source bone, so the root joint's
-            # rest-frame offset is half of the first source-bone length.
-            root_allowance = 0.5 * float(bodies[0].get("rbs_full_length", 0.0))
-            constraint_obj = _make_constraint(
-                f"{CONSTRAINT_PREFIX}{arm.name}_ROOT",
-                anchor, bodies[0], driver_targets[0][0].matrix_world.translation,
-                body_coll,
-                settings.spring_stiffness * SPRING_PARAMETER_SCALE * follow,
-                settings.spring_damping * SPRING_PARAMETER_SCALE / follow,
-                True,
-                max_distance=root_allowance,
-            )
-            # The constraint pivot follows the passive anchor. It therefore
-            # follows the upstream animation parent without reading root_bone.
-            root_constraint_world = constraint_obj.matrix_world.copy()
-            constraint_obj.parent = anchor
-            constraint_obj.matrix_world = root_constraint_world
-            constraint_obj["rbs_chain_id"] = chain_id
-            root_follow_target = _make_root_follow_target(
-                arm,
-                root_bone,
-                bodies[0],
-                body_coll,
-                chain_id=chain_id,
-            )
-            if not _bone_has_simulation_driver(root_bone):
-                _ensure_damped_follow_constraint(
+        n_chain = len(chain)
+        taper_radius_tip = float(getattr(settings, "taper_radius_tip", 1.0))
+        taper_mass_tip = float(getattr(settings, "taper_mass_tip", 1.0))
+        taper_stiff_tip = float(getattr(settings, "taper_stiffness_tip", 1.0))
+        taper_swing_tip = float(getattr(settings, "taper_swing_tip", 1.0))
+        use_angle_limit = bool(getattr(settings, "use_angle_limit", True))
+        base_swing = float(getattr(settings, "max_swing_angle", math.radians(45.0)))
+        base_twist = float(getattr(settings, "max_twist_angle", math.radians(15.0)))
+        use_pose_clamp = bool(getattr(settings, "use_pose_angle_clamp", False))
+        ang_spring_scale = float(getattr(settings, "angular_spring_scale", 1.0))
+        root_bone_name = root_bone.name
+        chain_bone_names = [pb.name for pb in chain]
+        # Operators that create rigid bodies require Object mode. Use context
+        # managers so exceptions never strand the armature in OBJECT mode and
+        # depsgraph follow callbacks do not perturb half-assembled chains.
+        with _suspend_follow_handlers(), _preserve_object_mode(context, arm):
+            _remove_constraint_rigid_bodies()
+            _remove_chain_for_build(arm, chain, root_bone)
+            _normalize_body_collision_masks(arm.name)
+            root_coll, body_coll, _collider_coll = physics_collections()
+            anchor = _make_anchor(arm, root_bone, body_coll, initial_anchor_matrix)
+            anchor["rbs_chain_id"] = chain_id
+            anchor["rbs_initial_follow_pending"] = True
+            anchor["rbs_initial_follow_frame"] = int(current_frame)
+            anchor["rbs_sync_anchor_matrix"] = _flatten_matrix(anchor.matrix_world)
+            existing_ik_bones = _generated_ik_chain_bones(arm)
+            bodies = []
+            driver_targets = []
+            seg_stiffs = []
+            seg_swings = []
+            seg_twists = []
+            chain_layers = _collision_layers_from_settings(settings)
+            for index, pb in enumerate(chain):
+                t = index / max(n_chain - 1, 1)
+                seg_radius = _lerp_taper(settings.chain_radius, taper_radius_tip, t, min_value=0.001)
+                seg_mass = _lerp_taper(settings.mass, taper_mass_tip, t, min_value=0.001)
+                seg_stiff_ui = _lerp_taper(
+                    settings.spring_stiffness, taper_stiff_tip, t, min_value=0.1, max_value=100.0
+                )
+                seg_swing, seg_twist = _clamp_swing_twist_rad(
+                    _lerp_taper(base_swing, taper_swing_tip, t, min_value=0.0),
+                    base_twist,
+                )
+                seg_stiffs.append(seg_stiff_ui)
+                seg_swings.append(seg_swing)
+                seg_twists.append(seg_twist)
+                body = _make_body_proxy(
+                    arm, pb, seg_radius, settings.body_length_scale, body_coll, chain_layers,
+                    seg_mass, settings.linear_damping, settings.angular_damping,
+                    initial_body_matrices.get(pb.name),
+                )
+                body["rbs_chain_id"] = chain_id
+                body["rbs_chain_index"] = int(index)
+                body["rbs_chain_length"] = int(n_chain)
+                body["rbs_base_radius"] = float(settings.chain_radius)
+                body["rbs_base_mass"] = float(settings.mass)
+                body["rbs_follow_strength"] = float(settings.follow_strength)
+                body["rbs_spring_stiffness_ui"] = float(settings.spring_stiffness)
+                body["rbs_spring_damping_ui"] = float(settings.spring_damping)
+                body["rbs_angular_spring_scale"] = ang_spring_scale
+                body["rbs_use_angle_limit"] = use_angle_limit
+                body["rbs_base_swing_rad"] = base_swing
+                body["rbs_base_twist_rad"] = base_twist
+                body["rbs_use_pose_angle_clamp"] = use_pose_clamp
+                body["rbs_taper_radius_tip"] = taper_radius_tip
+                body["rbs_taper_mass_tip"] = taper_mass_tip
+                body["rbs_taper_stiffness_tip"] = taper_stiff_tip
+                body["rbs_taper_swing_tip"] = taper_swing_tip
+                body["rbs_initial_follow_pending"] = True
+                body["rbs_initial_follow_frame"] = int(current_frame)
+                bodies.append(body)
+                targets = _make_body_driver_targets(body, arm, pb, body["rbs_full_length"], body_coll)
+                for target in targets:
+                    target["rbs_chain_id"] = chain_id
+                body["rbs_head_target_name"] = targets[0].name
+                body["rbs_tail_target_name"] = targets[1].name
+                driver_targets.append(targets)
+            # Anchor-to-first spring uses follow_strength with bounded damping so
+            # very low follow_strength never explodes Bullet's spring integrator.
+            follow = max(min(float(settings.follow_strength), 1.0), 0.05)
+            damp_factor = _safe_root_damping_factor(follow)
+            if bodies:
+                root_allowance = 0.5 * float(bodies[0].get("rbs_full_length", 0.0))
+                root_lin_stiff = seg_stiffs[0] * SPRING_PARAMETER_SCALE * follow
+                root_lin_damp = settings.spring_damping * SPRING_PARAMETER_SCALE * damp_factor
+                first_rot = initial_body_matrices[chain_bone_names[0]].to_quaternion()
+                constraint_obj = _make_constraint(
+                    f"{CONSTRAINT_PREFIX}{arm.name}_{root_bone_name}_ROOT",
+                    anchor, bodies[0], driver_targets[0][0].matrix_world.translation,
+                    body_coll,
+                    root_lin_stiff,
+                    root_lin_damp,
+                    True,
+                    max_distance=root_allowance,
+                    rotation_quaternion=first_rot,
+                    use_angle_limit=use_angle_limit,
+                    max_swing_rad=seg_swings[0],
+                    max_twist_rad=seg_twists[0],
+                    ang_stiffness=root_lin_stiff * ang_spring_scale,
+                    ang_damping=root_lin_damp * ang_spring_scale,
+                    is_root_joint=True,
+                )
+                root_constraint_world = constraint_obj.matrix_world.copy()
+                constraint_obj.parent = anchor
+                constraint_obj.matrix_parent_inverse = anchor.matrix_world.inverted()
+                constraint_obj.matrix_world = root_constraint_world
+                constraint_obj["rbs_chain_id"] = chain_id
+                constraint_obj["rbs_chain_index"] = 0
+                root_follow_target = _make_root_follow_target(
                     arm,
-                    arm.pose.bones[root_bone.name],
-                    root_follow_target,
-                    settings.follow_strength,
-                    overwrite=False,
+                    root_bone,
+                    bodies[0],
+                    body_coll,
                     chain_id=chain_id,
                 )
-        for index in range(1, len(bodies)):
-            parent = bodies[index - 1]
-            child = bodies[index]
-            constraint_obj = _make_constraint(
-                f"{CONSTRAINT_PREFIX}{arm.name}_{chain[index - 1].name}_{chain[index].name}",
-                parent, child, driver_targets[index][0].matrix_world.translation,
-                body_coll,
-                settings.spring_stiffness * SPRING_PARAMETER_SCALE,
-                settings.spring_damping * SPRING_PARAMETER_SCALE,
-                True,
-                max_distance=0.0,
-            )
-            constraint_obj["rbs_chain_id"] = chain_id
-        for pb, (head_target, tail_target) in zip(chain, driver_targets):
-            _add_pose_driver(arm.pose.bones[pb.name], head_target, tail_target)
-        # Keep proxies kinematic until every joint and pose driver exists;
-        # release the construction lock after the final pose update below.
-        if existing_ik_bones:
-            # Run after pose drivers exist so the helper can detect overlap
-            # with the newly created rigid-body chain.
-            _freeze_helpers_on_ik_chain(arm, existing_ik_bones)
-        # Existing colliders on simulated bones must be frozen at their
-        # generated pose; keeping a BONE parent here would make the rigid-body
-        # world depend on the pose bone that is itself driven by that world.
-        _freeze_colliders_on_simulated_bones(arm)
-        _stabilize_body_collider_overlaps(arm.name)
-        _set_body_proxy_visibility(arm.name, settings.bodies_visible)
-        _rebuild_follow_object_cache()
-        bpy.context.view_layer.objects.active = arm
-        arm.select_set(True)
-        bpy.ops.object.mode_set(mode="POSE")
-        arm.data.bones.active = arm.data.bones.get(root_bone.name)
-        # Constraint helpers must never keep a stray rigid body: Blender's
-        # constraint_add operator can leave one behind, and a dynamic helper
-        # would enter the collision world and fight the chain it belongs to.
+                if not _bone_has_simulation_driver(root_bone):
+                    _ensure_damped_follow_constraint(
+                        arm,
+                        arm.pose.bones[root_bone_name],
+                        root_follow_target,
+                        settings.follow_strength,
+                        overwrite=False,
+                        chain_id=chain_id,
+                    )
+            for index in range(1, len(bodies)):
+                parent = bodies[index - 1]
+                child = bodies[index]
+                lin_stiff = seg_stiffs[index] * SPRING_PARAMETER_SCALE
+                lin_damp = settings.spring_damping * SPRING_PARAMETER_SCALE
+                child_rot = initial_body_matrices[chain_bone_names[index]].to_quaternion()
+                constraint_obj = _make_constraint(
+                    f"{CONSTRAINT_PREFIX}{arm.name}_{chain_bone_names[index - 1]}_{chain_bone_names[index]}",
+                    parent, child, driver_targets[index][0].matrix_world.translation,
+                    body_coll,
+                    lin_stiff,
+                    lin_damp,
+                    True,
+                    max_distance=0.0,
+                    rotation_quaternion=child_rot,
+                    use_angle_limit=use_angle_limit,
+                    max_swing_rad=seg_swings[index],
+                    max_twist_rad=seg_twists[index],
+                    ang_stiffness=lin_stiff * ang_spring_scale,
+                    ang_damping=lin_damp * ang_spring_scale,
+                    is_root_joint=False,
+                )
+                constraint_obj["rbs_chain_id"] = chain_id
+                constraint_obj["rbs_chain_index"] = int(index)
+            for index, (pb_name, (head_target, tail_target)) in enumerate(zip(chain_bone_names, driver_targets)):
+                _add_pose_driver(
+                    arm.pose.bones[pb_name],
+                    head_target,
+                    tail_target,
+                    armature=arm,
+                    use_pose_angle_clamp=use_pose_clamp,
+                    max_swing_rad=seg_swings[index],
+                    max_twist_rad=seg_twists[index],
+                    keep_connected=True,
+                )
+            if existing_ik_bones:
+                _freeze_helpers_on_ik_chain(arm, existing_ik_bones)
+            _freeze_colliders_on_simulated_bones(arm)
+            _stabilize_body_collider_overlaps(arm.name)
+            _set_body_proxy_visibility(arm.name, settings.bodies_visible)
+            _rebuild_follow_object_cache()
+        arm.data.bones.active = arm.data.bones.get(root_bone_name)
         _remove_nonphysics_rigid_bodies()
-        # The new chain may sit on layers that no existing collider covers, so the
-        # obstacles of this armature are re-synced to every layer the proxies use.
         _sync_collider_layers(arm.name)
-        # The chain is held on "Animated" only *while* it is being assembled.
-        # It has to leave this operator dynamic: a body left Animated is baked
-        # as a static input, so the baked cache comes out frozen.  Passive
-        # colliders, the anchor and the limit targets keep the flag on.
         _normalize_rigid_body_animation(arm.name)
+        _invalidate_ui_cache()
         bpy.context.view_layer.update()
-        self.report({"INFO"}, f"已生成 {len(chain)} 个动态刚体；根骨骼 {root_bone.name} 保持动画跟随")
+        self.report({"INFO"}, f"已生成 {len(chain)} 个动态刚体；根骨骼 {root_bone_name} 保持动画跟随")
         return {"FINISHED"}
 
 class AYARBS_OT_reset_body_positions(bpy.types.Operator):
@@ -349,85 +411,93 @@ class AYARBS_OT_reset_body_positions(bpy.types.Operator):
                 if constraint.name.startswith((f"{PREFIX}SIMULATION", DAMPED_FOLLOW_PREFIX)):
                     muted.append((constraint, bool(constraint.mute)))
                     constraint.mute = True
-        bpy.context.view_layer.update()
-        target_matrices = {}
-        for body in bodies:
-            pose_bone = arm.pose.bones.get(str(body.get("rbs_bone", "")))
-            if pose_bone is None:
-                continue
-            head, tail, _delta, _length = _bone_points(arm, pose_bone)
-            matrix = _bone_world_rotation(arm, pose_bone).to_matrix().to_4x4()
-            matrix.translation = (head + tail) * 0.5
-            target_matrices[body.name] = matrix
+        try:
+            bpy.context.view_layer.update()
+            target_matrices = {}
+            for body in bodies:
+                pose_bone = arm.pose.bones.get(str(body.get("rbs_bone", "")))
+                if pose_bone is None:
+                    continue
+                head, tail, _delta, _length = _bone_points(arm, pose_bone)
+                matrix = _bone_world_rotation(arm, pose_bone).to_matrix().to_4x4()
+                matrix.translation = (head + tail) * 0.5
+                target_matrices[body.name] = matrix
 
-        anchors = [
-            obj for obj in bpy.data.objects
-            if obj.get("rbs_kind") == "ANCHOR"
-            and obj.get("rbs_armature") == arm.name
-            and obj.get("rbs_generated")
-        ]
-        for anchor in anchors:
-            root_bone = arm.pose.bones.get(str(anchor.get("rbs_bone", "")))
-            if root_bone is not None:
-                world = anchor.matrix_world.copy()
-                world.translation = _bone_points(arm, root_bone)[1]
-                anchor.matrix_world = world
+            anchors = [
+                obj for obj in bpy.data.objects
+                if obj.get("rbs_kind") == "ANCHOR"
+                and obj.get("rbs_armature") == arm.name
+                and obj.get("rbs_generated")
+            ]
+            for anchor in anchors:
+                root_bone = arm.pose.bones.get(str(anchor.get("rbs_bone", "")))
+                if root_bone is not None:
+                    world = _bone_world_rotation(arm, root_bone).to_matrix().to_4x4()
+                    world.translation = _bone_points(arm, root_bone)[1]
+                    anchor.matrix_world = world
 
-        for body in bodies:
-            matrix = target_matrices.get(body.name)
-            if matrix is None:
-                continue
-            body.rigid_body.kinematic = True
-            body.matrix_world = matrix
-            body["rbs_initial_follow_pending"] = True
-            body["rbs_initial_follow_frame"] = frame
+            for body in bodies:
+                matrix = target_matrices.get(body.name)
+                if matrix is None:
+                    continue
+                body.rigid_body.kinematic = True
+                body.matrix_world = matrix
+                body["rbs_initial_follow_pending"] = True
+                body["rbs_initial_follow_frame"] = frame
 
-        # Put every unparented joint pivot back on the child bone head. The
-        # root joint remains parented to its passive anchor.
-        for joint in bpy.data.objects:
-            if (
-                not joint.get("rbs_generated")
-                or joint.get("rbs_kind") != "CONSTRAINT"
-                or joint.get("rbs_armature") != arm.name
-                or joint.rigid_body_constraint is None
-            ):
-                continue
-            child = joint.rigid_body_constraint.object2
-            child_bone = (
-                arm.pose.bones.get(str(child.get("rbs_bone", "")))
-                if child is not None and child.get("rbs_kind") == "BODY"
-                else None
-            )
-            if child_bone is None:
-                continue
-            if joint.name.endswith("_ROOT"):
-                continue
-            if joint.parent is not None:
-                joint.parent = None
-            joint.matrix_world.translation = _bone_points(arm, child_bone)[0]
+            # Reset joint pivots and (for aligned joints) world orientations to the
+            # child bone head. Keep every root joint parented to its passive anchor,
+            # even when Blender appended .001/.002 suffixes on multi-chain armatures.
+            for joint in bpy.data.objects:
+                if (
+                    not joint.get("rbs_generated")
+                    or joint.get("rbs_kind") != "CONSTRAINT"
+                    or joint.get("rbs_armature") != arm.name
+                    or joint.rigid_body_constraint is None
+                ):
+                    continue
+                child = joint.rigid_body_constraint.object2
+                child_bone = (
+                    arm.pose.bones.get(str(child.get("rbs_bone", "")))
+                    if child is not None and child.get("rbs_kind") == "BODY"
+                    else None
+                )
+                if child_bone is None:
+                    continue
+                child_head = _bone_points(arm, child_bone)[0]
+                is_root = _is_root_joint_object(joint)
+                if is_root:
+                    if joint.get("rbs_joint_aligned"):
+                        world = _bone_world_rotation(arm, child_bone).to_matrix().to_4x4()
+                        world.translation = child_head
+                        joint.matrix_world = world
+                    continue
+                if joint.parent is not None:
+                    joint.parent = None
+                if joint.get("rbs_joint_aligned"):
+                    world = _bone_world_rotation(arm, child_bone).to_matrix().to_4x4()
+                    world.translation = child_head
+                    joint.matrix_world = world
+                else:
+                    joint.matrix_world.translation = child_head
 
-        for anchor in anchors:
-            anchor["rbs_sync_anchor_matrix"] = _flatten_matrix(anchor.matrix_world)
-            anchor["rbs_initial_follow_pending"] = True
-            anchor["rbs_initial_follow_frame"] = frame
+            for anchor in anchors:
+                anchor["rbs_sync_anchor_matrix"] = _flatten_matrix(anchor.matrix_world)
+                anchor["rbs_initial_follow_pending"] = True
+                anchor["rbs_initial_follow_frame"] = frame
 
-        # A complete reset also re-syncs the imperative follow state: the root
-        # anchors, the root follow targets and the static IK helpers are moved by
-        # callbacks rather than by parenting, so refreshing them here means a
-        # bake started right after a reset uses the same positions normal
-        # playback would show.
-        _update_dynamic_root_anchors()
-        _update_root_follow_targets()
-        _update_static_ik_helpers(scene, None)
-        # Resetting must not leave the proxies on "Animated": only the passive
-        # colliders and the internal anchor/limit targets are driven from outside
-        # the solver, so only they keep the flag.  Applying the new transforms
-        # above may hold the bodies animated, so the flag is re-checked here.
-        released, reasserted = _normalize_rigid_body_animation(arm.name)
-        bpy.context.view_layer.update()
-        for constraint, was_muted in muted:
-            constraint.mute = was_muted
-        bpy.context.view_layer.update()
+            _update_dynamic_root_anchors()
+            _update_root_follow_targets()
+            _update_static_ik_helpers(scene, None)
+            released, reasserted = _normalize_rigid_body_animation(arm.name)
+            bpy.context.view_layer.update()
+        finally:
+            for constraint, was_muted in muted:
+                try:
+                    constraint.mute = was_muted
+                except ReferenceError:
+                    pass
+            bpy.context.view_layer.update()
         message = (
             f"已将 {len(bodies)} 个刚体代理重置到对应骨骼中心"
             "（含跟随状态与动画选项）"
@@ -442,11 +512,26 @@ class AYARBS_OT_reset_body_positions(bpy.types.Operator):
 
 
 def _bound_subsurf_modifiers(armature):
-    """Return subdivision modifiers on meshes bound to the given armature."""
+    """Return subdivision modifiers on meshes bound to ``armature`` (cached)."""
     if armature is None or armature.type != "ARMATURE":
         return []
+    cache_key = (armature.name, _UI_CACHE_GENERATION, len(bpy.data.objects))
+    cached = _SUBSURF_MODIFIERS_CACHE.get(armature.name)
+    if cached is not None and cached[0] == cache_key:
+        resolved = []
+        valid = True
+        for mesh_name, mod_name in cached[1]:
+            mesh = bpy.data.objects.get(mesh_name)
+            mod = mesh.modifiers.get(mod_name) if mesh is not None else None
+            if mod is None or mod.type != "SUBSURF" or not hasattr(mod, "use_limit_surface"):
+                valid = False
+                break
+            resolved.append((mesh, mod))
+        if valid:
+            return resolved
 
     modifiers = []
+    entries = []
     for mesh in bpy.data.objects:
         if mesh.type != "MESH":
             continue
@@ -455,11 +540,11 @@ def _bound_subsurf_modifiers(armature):
             for modifier in mesh.modifiers
         ):
             continue
-        modifiers.extend(
-            (mesh, modifier)
-            for modifier in mesh.modifiers
-            if modifier.type == "SUBSURF" and hasattr(modifier, "use_limit_surface")
-        )
+        for modifier in mesh.modifiers:
+            if modifier.type == "SUBSURF" and hasattr(modifier, "use_limit_surface"):
+                modifiers.append((mesh, modifier))
+                entries.append((mesh.name, modifier.name))
+    _SUBSURF_MODIFIERS_CACHE[armature.name] = (cache_key, tuple(entries))
     return modifiers
 
 
@@ -723,38 +808,486 @@ class AYARBS_OT_toggle_body_proxies(bpy.types.Operator):
         self.report({"INFO"}, f"当前骨架的刚体代理已{state}（物理仍然生效）")
         return {"FINISHED"}
 
+def _selected_chain_ids(context, armature):
+    """Return ordered unique chain IDs intersecting the selected bones."""
+    bone_names = set(_selected_bone_names(context, armature))
+    if not bone_names:
+        return []
+    found = []
+    seen = set()
+    for obj in bpy.data.objects:
+        if not obj.get("rbs_generated") or obj.get("rbs_armature") != armature.name:
+            continue
+        if obj.get("rbs_kind") not in {"BODY", "ANCHOR"}:
+            continue
+        if obj.get("rbs_bone") not in bone_names:
+            continue
+        cid = str(obj.get("rbs_chain_id", "") or "")
+        if cid and cid not in seen:
+            seen.add(cid)
+            found.append(cid)
+    return found
+
+
+def _serialize_presets_payload(settings):
+    """Serialize scene user presets into a versioned JSON-ready dict."""
+    items = []
+    for preset in getattr(settings, "chain_presets", ()):
+        name = str(getattr(preset, "preset_name", "") or "").strip()
+        if not name:
+            continue
+        entry = {"preset_name": name}
+        for field in _CHAIN_PRESET_FIELDS:
+            val = getattr(preset, field, None)
+            if isinstance(val, bool):
+                entry[field] = bool(val)
+            elif val is not None:
+                entry[field] = float(val)
+        items.append(entry)
+    return {"schema_version": _PRESET_SCHEMA_VERSION, "presets": items}
+
+
+def _import_presets_payload(settings, payload):
+    """Validate and merge a versioned JSON presets dict into ``settings``."""
+    if not isinstance(payload, dict):
+        raise ValueError("Preset JSON root must be an object")
+    items = payload.get("presets")
+    if not isinstance(items, list):
+        raise ValueError("Preset JSON must contain a 'presets' list")
+    defaults = _BUILTIN_CHAIN_PRESETS["DEFAULT"]
+    added = 0
+    updated = 0
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("preset_name", "") or "").strip()
+        if not name:
+            continue
+        norm = _normalize_preset_name(name)
+        target = next(
+            (p for p in settings.chain_presets if _normalize_preset_name(p.preset_name) == norm),
+            None,
+        )
+        if target is None:
+            target = settings.chain_presets.add()
+            target.preset_name = name
+            added += 1
+        else:
+            updated += 1
+        for field in _CHAIN_PRESET_FIELDS:
+            default_val = defaults[field]
+            val = raw.get(field, default_val)
+            try:
+                if isinstance(default_val, bool):
+                    setattr(target, field, bool(val))
+                else:
+                    setattr(target, field, float(val))
+            except (TypeError, ValueError):
+                setattr(target, field, default_val)
+    return added, updated
+
+
+class AYARBS_OT_pick_chain_settings(bpy.types.Operator):
+    """Read parameters and angle limits from the selected rigid-body chain."""
+
+    bl_idname = "rbs.pick_chain_settings"
+    bl_label = "吸取选中链参数"
+    bl_description = "从当前选中骨骼所属的刚体链读取物理参数与最大旋转角度到面板"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        obj = getattr(context, "object", None)
+        return obj is not None and obj.type == "ARMATURE"
+
+    def execute(self, context):
+        arm = context.object
+        settings = context.scene.rbs_settings
+        chain_ids = _selected_chain_ids(context, arm)
+        if not chain_ids:
+            self.report({"WARNING"}, "请先选中一条已生成刚体链中的骨骼")
+            return {"CANCELLED"}
+        cid = chain_ids[0]
+        bodies = [
+            obj for obj in bpy.data.objects
+            if obj.get("rbs_generated")
+            and obj.get("rbs_armature") == arm.name
+            and obj.get("rbs_kind") == "BODY"
+            and str(obj.get("rbs_chain_id", "")) == cid
+            and obj.rigid_body is not None
+        ]
+        if not bodies:
+            self.report({"WARNING"}, "未找到该链条对应的刚体代理")
+            return {"CANCELLED"}
+        bodies.sort(key=lambda o: int(o.get("rbs_chain_index", 0)))
+        first = bodies[0]
+        rb = first.rigid_body
+        joints = [
+            obj for obj in bpy.data.objects
+            if obj.get("rbs_generated")
+            and obj.get("rbs_armature") == arm.name
+            and obj.get("rbs_kind") == "CONSTRAINT"
+            and str(obj.get("rbs_chain_id", "")) == cid
+            and obj.rigid_body_constraint is not None
+        ]
+        non_root = next((j for j in joints if not _is_root_joint_object(j)), None)
+        sample_joint = non_root or (joints[0] if joints else None)
+
+        settings.chain_radius = max(0.001, float(first.get("rbs_base_radius", first.get("rbs_radius", settings.chain_radius))))
+        settings.body_length_scale = min(1.0, max(0.1, float(first.get("rbs_length_scale", settings.body_length_scale))))
+        settings.mass = max(0.001, float(first.get("rbs_base_mass", rb.mass)))
+        settings.linear_damping = min(1.0, max(0.0, float(rb.linear_damping)))
+        settings.angular_damping = min(1.0, max(0.0, float(rb.angular_damping)))
+        settings.follow_strength = min(1.0, max(0.0, float(first.get("rbs_follow_strength", settings.follow_strength))))
+        if "rbs_spring_stiffness_ui" in first:
+            settings.spring_stiffness = min(100.0, max(1.0, float(first["rbs_spring_stiffness_ui"])))
+        elif sample_joint is not None:
+            settings.spring_stiffness = min(100.0, max(1.0, float(sample_joint.rigid_body_constraint.spring_stiffness_x) / SPRING_PARAMETER_SCALE))
+        if "rbs_spring_damping_ui" in first:
+            settings.spring_damping = min(100.0, max(1.0, float(first["rbs_spring_damping_ui"])))
+        elif sample_joint is not None:
+            settings.spring_damping = min(100.0, max(1.0, float(sample_joint.rigid_body_constraint.spring_damping_x) / SPRING_PARAMETER_SCALE))
+        settings.angular_spring_scale = min(5.0, max(0.05, float(first.get("rbs_angular_spring_scale", 1.0))))
+        if "rbs_use_angle_limit" in first:
+            settings.use_angle_limit = bool(first["rbs_use_angle_limit"])
+        elif sample_joint is not None:
+            settings.use_angle_limit = bool(sample_joint.rigid_body_constraint.use_limit_ang_x)
+        swing_default = float(first.get("rbs_base_swing_rad", sample_joint.get("rbs_max_swing_rad", settings.max_swing_angle) if sample_joint else settings.max_swing_angle))
+        twist_default = float(first.get("rbs_base_twist_rad", sample_joint.get("rbs_max_twist_rad", settings.max_twist_angle) if sample_joint else settings.max_twist_angle))
+        swing_c, twist_c = _clamp_swing_twist_rad(swing_default, twist_default)
+        settings.max_swing_angle = swing_c
+        settings.max_twist_angle = twist_c
+        pose_bone = arm.pose.bones.get(str(first.get("rbs_bone", "")))
+        has_clamp = pose_bone is not None and pose_bone.constraints.get(SIMULATION_LIMIT_ROTATION_NAME) is not None
+        settings.use_pose_angle_clamp = bool(first.get("rbs_use_pose_angle_clamp", has_clamp))
+        settings.taper_radius_tip = float(first.get("rbs_taper_radius_tip", 1.0))
+        settings.taper_mass_tip = float(first.get("rbs_taper_mass_tip", 1.0))
+        settings.taper_stiffness_tip = float(first.get("rbs_taper_stiffness_tip", 1.0))
+        settings.taper_swing_tip = float(first.get("rbs_taper_swing_tip", 1.0))
+        self.report({"INFO"}, f"已从刚体链（{len(bodies)} 节）吸取参数")
+        return {"FINISHED"}
+
+
+class AYARBS_OT_apply_chain_settings(bpy.types.Operator):
+    """Update parameters and angle limits on existing selected rigid-body chains."""
+
+    bl_idname = "rbs.apply_chain_settings"
+    bl_label = "应用参数到选中链"
+    bl_description = "将当前面板的物理参数、最大旋转角度与渐变倍率直接应用到选中骨骼所属的已有刚体链，无需删链重建"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        obj = getattr(context, "object", None)
+        return obj is not None and obj.type == "ARMATURE"
+
+    def execute(self, context):
+        arm = context.object
+        settings = context.scene.rbs_settings
+        chain_ids = _selected_chain_ids(context, arm)
+        if not chain_ids:
+            self.report({"WARNING"}, "请先选中至少一条已生成刚体链中的骨骼")
+            return {"CANCELLED"}
+        cid_set = set(chain_ids)
+        bodies_by_chain = {cid: [] for cid in chain_ids}
+        joints_by_chain = {cid: [] for cid in chain_ids}
+        for obj in bpy.data.objects:
+            if not obj.get("rbs_generated") or obj.get("rbs_armature") != arm.name:
+                continue
+            cid = str(obj.get("rbs_chain_id", "") or "")
+            if cid not in cid_set:
+                continue
+            kind = obj.get("rbs_kind")
+            if kind == "BODY" and obj.rigid_body is not None:
+                bodies_by_chain[cid].append(obj)
+            elif kind == "CONSTRAINT" and obj.rigid_body_constraint is not None:
+                joints_by_chain[cid].append(obj)
+
+        taper_radius_tip = float(settings.taper_radius_tip)
+        taper_mass_tip = float(settings.taper_mass_tip)
+        taper_stiff_tip = float(settings.taper_stiffness_tip)
+        taper_swing_tip = float(settings.taper_swing_tip)
+        use_angle_limit = bool(settings.use_angle_limit)
+        base_swing = float(settings.max_swing_angle)
+        base_twist = float(settings.max_twist_angle)
+        use_pose_clamp = bool(settings.use_pose_angle_clamp)
+        ang_spring_scale = float(settings.angular_spring_scale)
+        follow = max(min(float(settings.follow_strength), 1.0), 0.05)
+        damp_factor = _safe_root_damping_factor(follow)
+
+        updated_bodies = 0
+        updated_joints = 0
+        for cid in chain_ids:
+            bodies = bodies_by_chain.get(cid) or []
+            if not bodies:
+                continue
+            # Preserve bone chain order even for legacy chains lacking rbs_chain_index.
+            bone_order = {}
+            parts = cid.split("|")
+            if len(parts) >= 3:
+                for idx, name in enumerate(parts[2].split(",")):
+                    bone_order[name] = idx
+            bodies.sort(key=lambda o: int(o.get("rbs_chain_index", bone_order.get(str(o.get("rbs_bone", "")), 0))))
+            n_chain = len(bodies)
+            index_by_body_name = {}
+            seg_params = {}
+            for index, body in enumerate(bodies):
+                t = index / max(n_chain - 1, 1)
+                seg_radius = _lerp_taper(settings.chain_radius, taper_radius_tip, t, min_value=0.001)
+                seg_mass = _lerp_taper(settings.mass, taper_mass_tip, t, min_value=0.001)
+                seg_stiff_ui = _lerp_taper(settings.spring_stiffness, taper_stiff_tip, t, min_value=0.1, max_value=100.0)
+                seg_swing, seg_twist = _clamp_swing_twist_rad(
+                    _lerp_taper(base_swing, taper_swing_tip, t, min_value=0.0),
+                    base_twist,
+                )
+                index_by_body_name[body.name] = index
+                seg_params[index] = (seg_stiff_ui, seg_swing, seg_twist)
+                rb = body.rigid_body
+                rb.mass = seg_mass
+                rb.linear_damping = float(settings.linear_damping)
+                rb.angular_damping = float(settings.angular_damping)
+                _configure_collision_contact(rb, seg_radius)
+                full_length = float(body.get("rbs_full_length", 0.0))
+                if full_length > 0.0 and body.data is not None:
+                    proxy_len = max(full_length * min(max(float(settings.body_length_scale), 0.1), 1.0), 0.001)
+                    if _rebuild_box_mesh_vertices(body.data, seg_radius, proxy_len, -proxy_len * 0.5):
+                        _refresh_rigidbody_collision_shape(body, rb.collision_shape, update=False)
+                body["rbs_chain_index"] = int(index)
+                body["rbs_chain_length"] = int(n_chain)
+                body["rbs_radius"] = seg_radius
+                body["rbs_base_radius"] = float(settings.chain_radius)
+                body["rbs_base_mass"] = float(settings.mass)
+                body["rbs_length_scale"] = float(settings.body_length_scale)
+                body["rbs_follow_strength"] = float(settings.follow_strength)
+                body["rbs_spring_stiffness_ui"] = float(settings.spring_stiffness)
+                body["rbs_spring_damping_ui"] = float(settings.spring_damping)
+                body["rbs_angular_spring_scale"] = ang_spring_scale
+                body["rbs_use_angle_limit"] = use_angle_limit
+                body["rbs_base_swing_rad"] = base_swing
+                body["rbs_base_twist_rad"] = base_twist
+                body["rbs_use_pose_angle_clamp"] = use_pose_clamp
+                body["rbs_taper_radius_tip"] = taper_radius_tip
+                body["rbs_taper_mass_tip"] = taper_mass_tip
+                body["rbs_taper_stiffness_tip"] = taper_stiff_tip
+                body["rbs_taper_swing_tip"] = taper_swing_tip
+                updated_bodies += 1
+
+                pb = arm.pose.bones.get(str(body.get("rbs_bone", "")))
+                if pb is not None:
+                    head_name = str(body.get("rbs_head_target_name", "") or f"{PREFIX}DRIVER_{arm.name}_{pb.name}_HEAD")
+                    head_target = bpy.data.objects.get(head_name)
+                    _apply_pose_angle_clamp(
+                        arm,
+                        pb,
+                        use_pose_clamp,
+                        seg_swing,
+                        seg_twist,
+                        keep_connected=True,
+                        head_target=head_target,
+                    )
+
+            for joint in joints_by_chain.get(cid) or []:
+                con = joint.rigid_body_constraint
+                child = con.object2
+                idx = index_by_body_name.get(child.name, int(joint.get("rbs_chain_index", 0))) if child else 0
+                seg_stiff_ui, seg_swing, seg_twist = seg_params.get(idx, (settings.spring_stiffness, base_swing, base_twist))
+                is_root = _is_root_joint_object(joint)
+                if is_root:
+                    lin_stiff = seg_stiff_ui * SPRING_PARAMETER_SCALE * follow
+                    lin_damp = settings.spring_damping * SPRING_PARAMETER_SCALE * damp_factor
+                else:
+                    lin_stiff = seg_stiff_ui * SPRING_PARAMETER_SCALE
+                    lin_damp = settings.spring_damping * SPRING_PARAMETER_SCALE
+                ang_stiff = lin_stiff * ang_spring_scale
+                ang_damp = lin_damp * ang_spring_scale
+                for axis in "xyz":
+                    setattr(con, f"spring_stiffness_{axis}", lin_stiff)
+                    setattr(con, f"spring_damping_{axis}", lin_damp)
+                    setattr(con, f"spring_stiffness_ang_{axis}", ang_stiff)
+                    setattr(con, f"spring_damping_ang_{axis}", ang_damp)
+                # Align legacy unaligned joints to their child bone axis when enabling limits.
+                if use_angle_limit and not joint.get("rbs_joint_aligned") and child is not None:
+                    child_pb = arm.pose.bones.get(str(child.get("rbs_bone", "")))
+                    if child_pb is not None:
+                        world = _bone_world_rotation(arm, child_pb).to_matrix().to_4x4()
+                        world.translation = joint.matrix_world.translation.copy()
+                        joint.matrix_world = world
+                        joint["rbs_joint_aligned"] = True
+                _apply_constraint_angle_limits(joint, use_angle_limit, seg_swing, seg_twist)
+                updated_joints += 1
+
+        # Also update root damped-follow influence for affected chains.
+        for pb in arm.pose.bones:
+            for con in pb.constraints:
+                if con.type == "DAMPED_TRACK" and con.name.startswith(DAMPED_FOLLOW_PREFIX):
+                    target = getattr(con, "target", None)
+                    if target is not None and str(target.get("rbs_chain_id", "")) in cid_set:
+                        con.influence = max(0.0, min(float(settings.follow_strength), 1.0))
+
+        bpy.context.view_layer.update()
+        _invalidate_ui_cache()
+        self.report(
+            {"INFO"},
+            f"已更新 {len(chain_ids)} 条刚体链：{updated_bodies} 个刚体代理、{updated_joints} 个关节（若有旧缓存请重新烘焙）",
+        )
+        return {"FINISHED"}
+
+
+class AYARBS_OT_toggle_physics_mute(bpy.types.Operator):
+    """Temporarily mute or restore RBS bone-driver constraints on the active armature."""
+
+    bl_idname = "rbs.toggle_physics_mute"
+    bl_label = "启用/静音物理驱动"
+    bl_description = "可逆地临时静音或恢复当前骨架的刚体模拟约束，便于 K 帧调整姿态（不删除代理与缓存）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        obj = getattr(context, "object", None)
+        return obj is not None and obj.type == "ARMATURE"
+
+    def execute(self, context):
+        arm = context.object
+        currently_muted = bool(arm.get("rbs_physics_muted", False))
+        # Avoid fighting constraints already muted by Bake to Frames.
+        baked_muted = {
+            (str(item[0]), str(item[1]), str(item[2]))
+            for item in _read_scene_json_list(context.scene, "rbs_frames_muted_constraints")
+            if isinstance(item, (list, tuple)) and len(item) >= 3
+        }
+        changed = 0
+        if not currently_muted:
+            saved = []
+            for pb in arm.pose.bones:
+                for con in pb.constraints:
+                    if not con.name.startswith((f"{PREFIX}SIMULATION", DAMPED_FOLLOW_PREFIX)):
+                        continue
+                    if con.mute:
+                        continue
+                    if (arm.name, pb.name, con.name) in baked_muted:
+                        continue
+                    con.mute = True
+                    saved.append([pb.name, con.name])
+                    changed += 1
+            if not changed:
+                self.report({"WARNING"}, "当前骨架没有可静音的活跃物理驱动约束")
+                return {"CANCELLED"}
+            arm["rbs_physics_muted"] = True
+            arm["rbs_physics_muted_list"] = saved
+            _invalidate_ui_cache()
+            bpy.context.view_layer.update()
+            self.report({"INFO"}, f"已临时静音 {changed} 个物理驱动约束（可随时恢复）")
+            return {"FINISHED"}
+
+        saved = list(arm.get("rbs_physics_muted_list") or [])
+        for entry in saved:
+            if len(entry) < 2:
+                continue
+            pb = arm.pose.bones.get(str(entry[0]))
+            con = pb.constraints.get(str(entry[1])) if pb is not None else None
+            if con is not None and (arm.name, pb.name, con.name) not in baked_muted:
+                con.mute = False
+                changed += 1
+        arm["rbs_physics_muted"] = False
+        if "rbs_physics_muted_list" in arm:
+            del arm["rbs_physics_muted_list"]
+        _invalidate_ui_cache()
+        bpy.context.view_layer.update()
+        self.report({"INFO"}, f"已恢复 {changed} 个物理驱动约束")
+        return {"FINISHED"}
+
+
+class AYARBS_OT_export_chain_presets(bpy.types.Operator, _ExportHelper):
+    """Export custom chain presets to a cross-project JSON file."""
+
+    bl_idname = "rbs.export_chain_presets"
+    bl_label = "导出预设 JSON"
+    bl_description = "将当前场景的自定义刚体链预设导出为 JSON 文件以便跨工程复用"
+    filename_ext = ".json"
+    filter_glob: StringProperty(default="*.json", options={"HIDDEN"})
+
+    def execute(self, context):
+        settings = getattr(context.scene, "rbs_settings", None)
+        if settings is None:
+            self.report({"ERROR"}, "缺少插件设置")
+            return {"CANCELLED"}
+        payload = _serialize_presets_payload(settings)
+        if not payload["presets"]:
+            self.report({"WARNING"}, "当前场景没有可导出的自定义预设")
+            return {"CANCELLED"}
+        path = Path(self.filepath)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.report({"INFO"}, f"已导出 {len(payload['presets'])} 个预设到 {path.name}")
+        return {"FINISHED"}
+
+
+class AYARBS_OT_import_chain_presets(bpy.types.Operator, _ImportHelper):
+    """Import custom chain presets from a JSON file."""
+
+    bl_idname = "rbs.import_chain_presets"
+    bl_label = "导入预设 JSON"
+    bl_description = "从 JSON 文件导入刚体链预设到当前场景（同名覆盖，缺失字段回退默认值）"
+    filename_ext = ".json"
+    filter_glob: StringProperty(default="*.json", options={"HIDDEN"})
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = getattr(context.scene, "rbs_settings", None)
+        if settings is None:
+            self.report({"ERROR"}, "缺少插件设置")
+            return {"CANCELLED"}
+        path = Path(self.filepath)
+        if not path.is_file():
+            self.report({"ERROR"}, f"找不到预设文件：{path}")
+            return {"CANCELLED"}
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            added, updated = _import_presets_payload(settings, payload)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            self.report({"ERROR"}, f"导入预设失败：{exc}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"预设导入完成：新增 {added} 个，更新 {updated} 个")
+        return {"FINISHED"}
+
+
 class AYARBS_OT_remove_chain(bpy.types.Operator):
     bl_idname = "rbs.remove_chain"
     bl_label = "删除刚体链"
     bl_options = {"REGISTER", "UNDO"}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
 
     def execute(self, context):
         arm = context.object if context.object and context.object.type == "ARMATURE" else None
         if arm is None:
             self.report({"WARNING"}, "请先选择一个骨架")
             return {"CANCELLED"}
-        old_mode = arm.mode
-        if old_mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-        chain_ids = {
-            str(obj.get("rbs_chain_id", ""))
-            for obj in bpy.data.objects
-            if obj.get("rbs_generated")
-            and obj.get("rbs_armature") == arm.name
-            and obj.get("rbs_kind") == "ANCHOR"
-            and obj.get("rbs_chain_id")
-        }
-        for chain_id in chain_ids:
-            _remove_chain_damped_follow(arm, chain_id)
-        _remove_generated(
-            arm.name,
-            object_kinds=CHAIN_OBJECT_KINDS,
-            constraint_prefixes=(f"{PREFIX}SIMULATION",),
-        )
-        _restore_colliders_on_unsimulated_bones(arm)
-        if old_mode != "OBJECT":
-            bpy.context.view_layer.objects.active = arm
-            bpy.ops.object.mode_set(mode=old_mode)
+        with _preserve_object_mode(context, arm):
+            chain_ids = {
+                str(obj.get("rbs_chain_id", ""))
+                for obj in bpy.data.objects
+                if obj.get("rbs_generated")
+                and obj.get("rbs_armature") == arm.name
+                and obj.get("rbs_kind") == "ANCHOR"
+                and obj.get("rbs_chain_id")
+            }
+            for chain_id in chain_ids:
+                _remove_chain_damped_follow(arm, chain_id)
+            _remove_generated(
+                arm.name,
+                object_kinds=CHAIN_OBJECT_KINDS,
+                constraint_prefixes=(f"{PREFIX}SIMULATION",),
+            )
+            _restore_colliders_on_unsimulated_bones(arm)
+            _sync_collider_layers(arm.name)
+            _rebuild_follow_object_cache()
+        if "rbs_physics_muted" in arm:
+            del arm["rbs_physics_muted"]
+        if "rbs_physics_muted_list" in arm:
+            del arm["rbs_physics_muted_list"]
+        _invalidate_ui_cache()
         self.report({"INFO"}, "已删除当前骨架的刚体链")
         return {"FINISHED"}
 
@@ -772,19 +1305,20 @@ class AYARBS_OT_remove_chain_selected(bpy.types.Operator):
         if not bone_names:
             self.report({"WARNING"}, "请在姿态模式下选择需要删除刚体的骨骼")
             return {"CANCELLED"}
-        old_mode = arm.mode
-        if old_mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-        removed = sum(
-            _remove_selected_chain_generated(arm, bone_name)
-            for bone_name in bone_names
-        )
-        _remove_chain_damped_follow(arm, bone_names=set(bone_names))
-        if old_mode != "OBJECT":
-            bpy.context.view_layer.objects.active = arm
-            bpy.ops.object.mode_set(mode=old_mode)
+        removed = 0
+        removed_bones = 0
+        with _preserve_object_mode(context, arm):
+            for bone_name in bone_names:
+                count = _remove_selected_chain_generated(arm, bone_name)
+                if count:
+                    removed += count
+                    removed_bones += 1
+            _remove_chain_damped_follow(arm, bone_names=set(bone_names))
+            _sync_collider_layers(arm.name)
+            _rebuild_follow_object_cache()
+        _invalidate_ui_cache()
         if not removed:
             self.report({"WARNING"}, "选中的骨骼没有找到刚体链生成内容")
             return {"CANCELLED"}
-        self.report({"INFO"}, f"已删除 {len(bone_names)} 根选中骨骼的刚体绑定")
+        self.report({"INFO"}, f"已删除 {removed_bones} 根选中骨骼的刚体绑定（共移除 {removed} 个生成对象）")
         return {"FINISHED"}

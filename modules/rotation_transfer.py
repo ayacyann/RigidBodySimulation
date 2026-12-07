@@ -90,6 +90,9 @@ class AYARBS_OT_remove_all_rotation_transfer(bpy.types.Operator):
     bl_label = "删除所有旋转传递"
     bl_options = {"REGISTER", "UNDO"}
 
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
     def execute(self, context):
         # The other "delete all" buttons stay available in Object/Edit mode;
         # this one used to be Pose-mode only, which greyed it out on a sidebar

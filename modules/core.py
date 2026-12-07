@@ -8,7 +8,9 @@ to a dynamic rigid body.
 
 import bpy
 from bpy.app.handlers import persistent
+from contextlib import contextmanager
 from mathutils import Matrix, Quaternion, Vector
+import math
 from math import pi, sin, cos
 import threading
 from bpy.props import (
@@ -23,24 +25,17 @@ from bpy.props import (
 )
 
 
-bl_info = {
-    "name": "Rigid Body Simulation",
-    "author": "ayacyann",
-    # Keep in sync with blender_manifest.toml: ``from .modules import *`` in
-    # __init__.py re-exports this dict, so this is the version Blender reads
-    # for a legacy add-on install.
-    "version": (1, 1, 4),
-    "blender": (3, 6, 0),
-    "location": "View3D > Sidebar > Rigid Body Simulation",
-    "description": "Create rigid-body simulation proxies for selected pose bones",
-    "category": "Animation",
-}
-
-
 ROOT_COLLECTION = "RBS_Physics"
 BODIES_COLLECTION = "RBS_Bodies"
 COLLIDERS_COLLECTION = "RBS_Colliders"
 IK_COLLECTION = "RBS_IK_Controls"
+SHARED_CONSTRAINT_MESH_NAME = "RBS_SHARED_CONSTRAINT_MESH"
+MAX_SWING_ANGLE_DEG = 170.0
+MAX_SWING_ANGLE_RAD = math.radians(MAX_SWING_ANGLE_DEG)
+MAX_TWIST_ANGLE_DEG = 85.0
+MAX_TWIST_ANGLE_RAD = math.radians(MAX_TWIST_ANGLE_DEG)
+BAKE_FRAME_MIN = -100000
+BAKE_FRAME_MAX = 1000000
 # IK shape metadata uses a fixed base size; the visible custom-shape scale is
 # controlled by AYARBS_Settings.ik_shape_size in the sidebar panel.
 IK_SHAPE_SIZE = 0.45
@@ -50,6 +45,11 @@ ROTATION_TRANSFER_PREFIX = "RBS_ROTATION_TRANSFER_"
 DAMPED_FOLLOW_PREFIX = "RBS_DAMPED_FOLLOW_"
 BODY_LIMIT_DISTANCE_PREFIX = "RBS_LIMIT_DISTANCE_"
 LIMIT_TARGET_PREFIX = "RBS_LIMIT_TARGET_"
+SIMULATION_LIMIT_ROTATION_NAME = f"{PREFIX}SIMULATION_LIMIT_ROTATION"
+# Module-level UI stats cache to avoid scanning bpy.data.objects on every redraw.
+_UI_CACHE_GENERATION = 0
+_ARMATURE_STATS_CACHE = {}
+_SUBSURF_MODIFIERS_CACHE = {}
 # Kept for migration of files made by the earlier object-level
 # LIMIT_DISTANCE implementation. New chains use native rigid-body joints.
 REFERENCE_ARMATURE_PREFIX = "RBS_REFERENCE_"
@@ -88,6 +88,18 @@ _DYNAMIC_ROOT_ANCHOR_NAMES = set()
 _ROOT_FOLLOW_TARGET_NAMES = set()
 _STATIC_IK_HELPER_NAMES = set()
 _FOLLOW_RELEASE_NAMES = set()
+_SUSPEND_FOLLOW_DEPTH = 0
+
+
+@contextmanager
+def _suspend_follow_handlers():
+    """Temporarily pause depsgraph follow callbacks while assembling a chain."""
+    global _SUSPEND_FOLLOW_DEPTH
+    _SUSPEND_FOLLOW_DEPTH += 1
+    try:
+        yield
+    finally:
+        _SUSPEND_FOLLOW_DEPTH = max(0, _SUSPEND_FOLLOW_DEPTH - 1)
 
 
 def _is_chinese_ui(context=None):
@@ -151,6 +163,28 @@ _PROPERTY_TOOLTIPS = {
     "Toggle Body Proxies": "显示或隐藏当前骨架的刚体代理。隐藏只影响视图，物理模拟仍然生效。",
     "Rigid Body World substeps per frame: higher values stabilise fast motion and small colliders, and lengthen the bake": "每帧步数：刚体世界每帧的模拟步数。数值越高，快速运动和细小碰撞体越稳定，但烘焙更慢。",
     "Rigid Body World solver iterations: higher values improve contact accuracy, and lengthen the bake": "求解器迭代次数：刚体世界的接触求解迭代次数。数值越高接触越精确，但烘焙更慢。",
+    "Enable angular rotation limits on chain joints to prevent physics explosions": "启用最大旋转角度：限制每个刚体关节的摆动与扭转角度，防止高速甩动时链条炸开或翻转。",
+    "Maximum bend (swing) angle around local X/Z axes per joint": "最大摆动角度：单节关节绕骨骼局部 X/Z 轴允许的最大弯曲角度（0°–170°）。",
+    "Maximum twist angle around bone local Y axis (capped at 85° to avoid Bullet gimbal lock)": "最大扭转角度：单节关节绕骨骼局部 Y 轴允许的最大扭转角度（上限 85° 以避开 Bullet 万向节死锁）。",
+    "Add a local LIMIT_ROTATION constraint on simulated pose bones as a hard fallback if Bullet spikes": "骨骼角度硬钳位兜底：在骨骼约束栈末尾追加局部 LIMIT_ROTATION 硬限位，并对相连子骨启用防脱节吸附。",
+    "Multiplier separating angular spring stiffness/damping from linear anti-stretch springs": "角度弹簧倍率：将角度弹簧刚度/阻尼与线性防拉伸弹簧分开缩放，数值越小摆动越柔软。",
+    "Tip multiplier for body radius from chain root (1.0) to tip": "末端半径倍率：从链根（1.0）到末端线性渐变刚体半径。",
+    "Tip multiplier for body mass from chain root (1.0) to tip": "末端质量倍率：从链根（1.0）到末端线性渐变刚体质量（发梢更轻可减少末端抽搐）。",
+    "Tip multiplier for spring stiffness from chain root (1.0) to tip": "末端刚度倍率：从链根（1.0）到末端线性渐变弹簧刚度。",
+    "Tip multiplier for max swing angle from chain root (1.0) to tip": "末端摆动角倍率：从链根（1.0）到末端线性渐变最大摆动角度（如 1.5 表示发根紧、发梢松）。",
+    "Which armatures or chains to bake into bone keyframes": "烘焙范围：选择仅烘焙当前骨架、仅选中链，或场景中全部骨架。",
+    "Only write rotation channels and omit location curves to reduce keyframe data size": "仅旋转通道：跳过位置曲线以减少约 43% 的关键帧数据体积。",
+    "Sample and write one keyframe every N frames": "采样步长：每隔 N 帧采样并写入一次关键帧。",
+    "Copy the active action to a new action before baking so original keyframes stay untouched": "烘焙到新动作：先复制当前 Action 再写入烘焙关键帧，保留原始动画不被修改。",
+    "Number of preroll settle frames inserted before the scene start frame": "预热帧数：在场景起始帧之前预留的物理自然下垂帧数（支持负帧）。",
+    # Collapsible sub-panel headers (English -> Chinese)
+    "Rigid-Body Cache Bake": "刚体缓存烘焙",
+    "Rigid-Body Bone Chain": "骨骼链刚体",
+    "Damped Follow": "阻尼跟随",
+    "IK Bone Chain": "IK骨骼链",
+    "Bone Colliders": "骨骼碰撞体",
+    "Rotation Transfer": "旋转传递",
+    "Delete All": "删除所有",
 }
 
 _PROPERTY_TOOLTIP_TRANSLATIONS = {
@@ -159,6 +193,226 @@ _PROPERTY_TOOLTIP_TRANSLATIONS = {
     "zh_CN": {("*", english): chinese for english, chinese in _PROPERTY_TOOLTIPS.items()},
     "zh_TW": {("*", english): chinese for english, chinese in _PROPERTY_TOOLTIPS.items()},
 }
+
+
+def _invalidate_ui_cache():
+    """Bump the lightweight sidebar cache generation after structural changes."""
+    global _UI_CACHE_GENERATION
+    _UI_CACHE_GENERATION += 1
+    _ARMATURE_STATS_CACHE.clear()
+    _SUBSURF_MODIFIERS_CACHE.clear()
+
+
+def _clamp_swing_twist_rad(swing_rad, twist_rad):
+    """Clamp swing/twist joint angle limits to Bullet-safe ranges (radians)."""
+    swing = max(0.0, min(float(swing_rad), MAX_SWING_ANGLE_RAD))
+    twist = max(0.0, min(float(twist_rad), MAX_TWIST_ANGLE_RAD))
+    return swing, twist
+
+
+def _safe_root_damping_factor(follow_strength):
+    """Bounded root-joint damping scale that prevents Bullet blowups at low follow."""
+    follow = max(min(float(follow_strength), 1.0), 0.05)
+    return max(0.5, min(2.0, 1.0 / math.sqrt(follow)))
+
+
+def _lerp_taper(base_value, tip_scale, factor, min_value=None, max_value=None):
+    """Linearly interpolate a parameter from root (factor=0) to tip (factor=1)."""
+    t = max(0.0, min(float(factor), 1.0))
+    scale = 1.0 + (float(tip_scale) - 1.0) * t
+    value = float(base_value) * scale
+    if min_value is not None:
+        value = max(value, min_value)
+    if max_value is not None:
+        value = min(value, max_value)
+    return value
+
+
+def _read_scene_json_list(scene, key):
+    """Read a JSON-encoded list from a scene IDProperty (with legacy list fallback)."""
+    if scene is None:
+        return []
+    raw = scene.get(key)
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        import json as _json
+        try:
+            parsed = _json.loads(raw)
+        except (ValueError, TypeError):
+            return []
+        return parsed if isinstance(parsed, list) else []
+    try:
+        return [list(item) if hasattr(item, "__iter__") and not isinstance(item, (str, bytes, dict)) else item for item in raw]
+    except TypeError:
+        return []
+
+
+def _write_scene_json_list(scene, key, items):
+    """Persist a heterogeneous list safely as JSON string on a scene IDProperty."""
+    if scene is None:
+        return
+    if not items:
+        if key in scene.keys():
+            del scene[key]
+        return
+    import json as _json
+    scene[key] = _json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+
+
+def _armature_stats_cached(armature, scene=None):
+    """Return cached counts and physics status for one armature without per-redraw scans."""
+    if armature is None or armature.type != "ARMATURE":
+        return (0, 0, 0, 0, False, False)
+    obj_count = len(bpy.data.objects)
+    muted_flag = bool(armature.get("rbs_physics_muted", False))
+    scene_obj = scene or _current_scene()
+    baked_record = _read_scene_json_list(scene_obj, "rbs_frames_baked_bones") if scene_obj is not None else []
+    baked_count = len(baked_record)
+    cache_key = (armature.name, _UI_CACHE_GENERATION, obj_count, muted_flag, baked_count)
+    cached = _ARMATURE_STATS_CACHE.get(armature.name)
+    if cached is not None and cached[0] == cache_key:
+        return cached[1]
+    chains = set()
+    bodies = 0
+    colliders = 0
+    joints = 0
+    arm_name = armature.name
+    for obj in bpy.data.objects:
+        if not obj.get("rbs_generated") or obj.get("rbs_armature") != arm_name:
+            continue
+        kind = obj.get("rbs_kind")
+        if kind == "BODY":
+            bodies += 1
+            cid = obj.get("rbs_chain_id")
+            if cid:
+                chains.add(str(cid))
+        elif kind == "COLLIDER":
+            colliders += 1
+        elif kind == "CONSTRAINT":
+            joints += 1
+    has_baked_frames = any(
+        isinstance(entry, (list, tuple)) and len(entry) >= 1 and entry[0] == arm_name
+        for entry in baked_record
+    )
+    stats = (len(chains), bodies, colliders, joints, muted_flag, has_baked_frames)
+    _ARMATURE_STATS_CACHE[arm_name] = (cache_key, stats)
+    return stats
+
+
+def _bake_estimate_signature(scene, frame_start, frame_end, world=None):
+    """Build a lightweight signature so stale bake speed estimates are invalidated."""
+    rbw = world if world is not None else getattr(scene, "rigidbody_world", None)
+    substeps = int(getattr(rbw, "substeps_per_frame", 0) or 0) if rbw is not None else 0
+    iters = int(getattr(rbw, "solver_iterations", 0) or 0) if rbw is not None else 0
+    body_count = sum(
+        1 for obj in bpy.data.objects
+        if obj.get("rbs_generated") and obj.get("rbs_kind") in {"BODY", "COLLIDER"}
+    )
+    return f"{int(frame_start)}:{int(frame_end)}:{substeps}:{iters}:{body_count}"
+
+
+@contextmanager
+def _preserve_object_mode(context, armature):
+    """Switch ``armature`` to OBJECT mode if needed and restore mode/active on exit."""
+    old_mode = getattr(armature, "mode", "OBJECT") if armature is not None else "OBJECT"
+    arm_name = armature.name if armature is not None else None
+    switched = False
+    if armature is not None and old_mode != "OBJECT":
+        bpy.context.view_layer.objects.active = armature
+        bpy.ops.object.mode_set(mode="OBJECT")
+        switched = True
+    try:
+        yield old_mode
+    finally:
+        if switched and arm_name:
+            restored = bpy.data.objects.get(arm_name)
+            if restored is not None and restored.name in bpy.context.view_layer.objects:
+                try:
+                    bpy.context.view_layer.objects.active = restored
+                    restored.select_set(True)
+                    if restored.mode != old_mode:
+                        bpy.ops.object.mode_set(mode=old_mode)
+                except (RuntimeError, TypeError):
+                    pass
+
+
+def _is_rbs_owned_datablock(data):
+    """Return True only for meshes/armatures created by this add-on."""
+    if data is None:
+        return False
+    if data.get("rbs_generated"):
+        return True
+    name = str(getattr(data, "name", "") or "")
+    return name.startswith(PREFIX)
+
+
+def _remove_object_and_orphan_data(obj, keep_shared_mesh=True):
+    """Unlink/remove ``obj`` and purge its owned datablock when it becomes unused."""
+    if obj is None:
+        return
+    data = getattr(obj, "data", None)
+    obj_type = getattr(obj, "type", "")
+    bpy.data.objects.remove(obj, do_unlink=True)
+    if data is None or getattr(data, "users", 1) > 0:
+        return
+    if keep_shared_mesh and data.get("rbs_shared_mesh"):
+        return
+    if not _is_rbs_owned_datablock(data):
+        return
+    try:
+        if obj_type == "MESH":
+            bpy.data.meshes.remove(data)
+        elif obj_type == "ARMATURE":
+            bpy.data.armatures.remove(data)
+    except (RuntimeError, ReferenceError):
+        pass
+
+
+def _cleanup_unused_shared_constraint_mesh():
+    """Remove the shared constraint mesh once no generated joints reference it."""
+    mesh = bpy.data.meshes.get(SHARED_CONSTRAINT_MESH_NAME)
+    if mesh is not None and mesh.get("rbs_shared_mesh") and mesh.users == 0:
+        try:
+            bpy.data.meshes.remove(mesh)
+        except (RuntimeError, ReferenceError):
+            pass
+
+
+def _shared_constraint_mesh():
+    """Return a single reusable low-poly mesh shared by all constraint helpers."""
+    mesh = bpy.data.meshes.get(SHARED_CONSTRAINT_MESH_NAME)
+    if mesh is not None and len(mesh.vertices) == 8:
+        return mesh
+    mesh = _make_box_mesh(SHARED_CONSTRAINT_MESH_NAME, 0.025, 0.05)
+    mesh.name = SHARED_CONSTRAINT_MESH_NAME
+    mesh["rbs_generated"] = True
+    mesh["rbs_shared_mesh"] = True
+    return mesh
+
+
+def _is_root_joint_object(joint):
+    """Identify a chain's root joint even when Blender appends .001 suffixes."""
+    if joint is None:
+        return False
+    if joint.get("rbs_is_root_joint"):
+        return True
+    con = getattr(joint, "rigid_body_constraint", None)
+    obj1 = getattr(con, "object1", None) if con is not None else None
+    if obj1 is not None and obj1.get("rbs_kind") == "ANCHOR":
+        return True
+    name = str(getattr(joint, "name", "") or "")
+    base = name.rsplit(".", 1)[0] if "." in name and name.rsplit(".", 1)[1].isdigit() else name
+    return base.endswith("_ROOT")
+
+
+def _bake_frames_scope_items(self, context):
+    """Return localized items for the bake-to-frames target scope enum."""
+    return [
+        ("ACTIVE_ARMATURE", _ui_text(context, "当前骨架", "Active Armature"), ""),
+        ("SELECTED_CHAINS", _ui_text(context, "仅选中链", "Selected Chains"), ""),
+        ("ALL_ARMATURES", _ui_text(context, "全部骨架", "All Armatures"), ""),
+    ]
 
 
 def _current_scene():
@@ -216,6 +470,14 @@ def _ensure_reference_armature(armature):
     if armature.animation_data is not None and armature.animation_data.action is not None:
         reference.animation_data_create()
         reference.animation_data.action = armature.animation_data.action
+        # Sync Blender 4.4+/5.x slotted action binding when available.
+        if hasattr(armature.animation_data, "action_slot") and hasattr(reference.animation_data, "action_slot"):
+            src_slot = getattr(armature.animation_data, "action_slot", None)
+            if src_slot is not None:
+                try:
+                    reference.animation_data.action_slot = src_slot
+                except (AttributeError, RuntimeError, TypeError):
+                    pass
     reference.matrix_world = armature.matrix_world.copy()
     reference.hide_viewport = True
     reference.hide_render = True
@@ -240,6 +502,15 @@ _CHAIN_PRESET_FIELDS = (
     "follow_strength",
     "spring_stiffness",
     "spring_damping",
+    "angular_spring_scale",
+    "use_angle_limit",
+    "max_swing_angle",
+    "max_twist_angle",
+    "use_pose_angle_clamp",
+    "taper_radius_tip",
+    "taper_mass_tip",
+    "taper_stiffness_tip",
+    "taper_swing_tip",
 )
 _BUILTIN_CHAIN_PRESETS = {
     "DEFAULT": {
@@ -252,6 +523,15 @@ _BUILTIN_CHAIN_PRESETS = {
         "follow_strength": 0.5,
         "spring_stiffness": 10.0,
         "spring_damping": 7.5,
+        "angular_spring_scale": 1.0,
+        "use_angle_limit": True,
+        "max_swing_angle": math.radians(45.0),
+        "max_twist_angle": math.radians(15.0),
+        "use_pose_angle_clamp": False,
+        "taper_radius_tip": 1.0,
+        "taper_mass_tip": 1.0,
+        "taper_stiffness_tip": 1.0,
+        "taper_swing_tip": 1.0,
     },
     "SKIRT": {
         "label": "裙摆",
@@ -263,6 +543,15 @@ _BUILTIN_CHAIN_PRESETS = {
         "follow_strength": 0.5,
         "spring_stiffness": 10.0,
         "spring_damping": 7.5,
+        "angular_spring_scale": 1.0,
+        "use_angle_limit": True,
+        "max_swing_angle": math.radians(40.0),
+        "max_twist_angle": math.radians(10.0),
+        "use_pose_angle_clamp": False,
+        "taper_radius_tip": 1.0,
+        "taper_mass_tip": 1.0,
+        "taper_stiffness_tip": 1.0,
+        "taper_swing_tip": 1.0,
     },
     "HAIR": {
         "label": "头发",
@@ -274,6 +563,15 @@ _BUILTIN_CHAIN_PRESETS = {
         "follow_strength": 0.5,
         "spring_stiffness": 15.0,
         "spring_damping": 10.0,
+        "angular_spring_scale": 1.0,
+        "use_angle_limit": True,
+        "max_swing_angle": math.radians(50.0),
+        "max_twist_angle": math.radians(15.0),
+        "use_pose_angle_clamp": False,
+        "taper_radius_tip": 1.0,
+        "taper_mass_tip": 1.0,
+        "taper_stiffness_tip": 1.0,
+        "taper_swing_tip": 1.0,
     },
     "RIBBON": {
         "label": "飘带",
@@ -285,6 +583,15 @@ _BUILTIN_CHAIN_PRESETS = {
         "follow_strength": 0.5,
         "spring_stiffness": 7.5,
         "spring_damping": 5.0,
+        "angular_spring_scale": 0.8,
+        "use_angle_limit": True,
+        "max_swing_angle": math.radians(65.0),
+        "max_twist_angle": math.radians(25.0),
+        "use_pose_angle_clamp": False,
+        "taper_radius_tip": 1.0,
+        "taper_mass_tip": 1.0,
+        "taper_stiffness_tip": 1.0,
+        "taper_swing_tip": 1.0,
     },
 }
 
@@ -489,13 +796,6 @@ def _remove_nonphysics_rigid_bodies():
             except (RuntimeError, TypeError):
                 pass
     return removed
-    scene = _current_scene()
-    world = scene.rigidbody_world if scene is not None else None
-    if world is not None:
-        try:
-            world.collection = root
-        except (AttributeError, TypeError):
-            pass
 
 
 def _activate(obj):
@@ -818,18 +1118,37 @@ def _normalize_body_collision_masks(armature_name=None, force=False):
         obj["rbs_collision_layers"] = [bool(value) for value in layers]
 
 
+def _local_mesh_dimensions(obj):
+    """Return unscaled local bounding-box dimensions of ``obj``."""
+    bbox = getattr(obj, "bound_box", None)
+    if bbox and len(bbox) == 8:
+        xs = [float(vertex[0]) for vertex in bbox]
+        ys = [float(vertex[1]) for vertex in bbox]
+        zs = [float(vertex[2]) for vertex in bbox]
+        return Vector((max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)))
+    scale = obj.scale
+    dims = obj.dimensions
+    return Vector(
+        (
+            abs(float(dims.x) / float(scale.x)) if abs(float(scale.x)) > 1e-8 else abs(float(dims.x)),
+            abs(float(dims.y) / float(scale.y)) if abs(float(scale.y)) > 1e-8 else abs(float(dims.y)),
+            abs(float(dims.z) / float(scale.z)) if abs(float(scale.z)) > 1e-8 else abs(float(dims.z)),
+        )
+    )
+
+
 def _proxy_collision_profile(obj):
     """Return the world axis, half length and radial radius of a proxy."""
     rb = getattr(obj, "rigid_body", None)
     shape = getattr(rb, "collision_shape", "BOX") if rb is not None else "BOX"
     rotation = obj.matrix_world.to_3x3().normalized()
-    local_dimensions = getattr(getattr(obj, "data", None), "dimensions", obj.dimensions)
-    scale = obj.scale
+    local_dimensions = _local_mesh_dimensions(obj)
+    world_scale = obj.matrix_world.to_scale()
     dimensions = Vector(
         (
-            abs(float(local_dimensions.x) * float(scale.x)),
-            abs(float(local_dimensions.y) * float(scale.y)),
-            abs(float(local_dimensions.z) * float(scale.z)),
+            abs(float(local_dimensions.x) * float(world_scale.x)),
+            abs(float(local_dimensions.y) * float(world_scale.y)),
+            abs(float(local_dimensions.z) * float(world_scale.z)),
         )
     )
     if obj.get("rbs_kind") == "BODY":
@@ -1161,19 +1480,20 @@ def _sync_bake_iteration_settings_from_world(scene=None):
         settings.bake_solver_iterations = iterations
 
 
-def _format_duration(seconds):
-    """Human-readable duration for the bake estimate."""
+def _format_duration(seconds, context=None):
+    """Human-readable duration for the bake estimate (localized)."""
+    zh = _is_chinese_ui(context)
     try:
         value = max(float(seconds), 0.0)
     except (TypeError, ValueError):
-        return "未知"
+        return "未知" if zh else "unknown"
     if value < 60.0:
-        return f"{value:.1f} 秒"
+        return f"{value:.1f} 秒" if zh else f"{value:.1f}s"
     minutes, rest = divmod(value, 60.0)
     if minutes < 60.0:
-        return f"{int(minutes)} 分 {rest:.0f} 秒"
+        return f"{int(minutes)} 分 {rest:.0f} 秒" if zh else f"{int(minutes)}m {rest:.0f}s"
     hours, minutes = divmod(int(minutes), 60)
-    return f"{hours} 小时 {minutes} 分"
+    return f"{hours} 小时 {minutes} 分" if zh else f"{hours}h {minutes}m"
 
 
 def _apply_bake_frame_range(settings, context=None):
@@ -1189,10 +1509,10 @@ def _apply_bake_frame_range(settings, context=None):
     if point_cache is None or settings is None:
         return
     start = _clip_bake_iteration_value(
-        getattr(settings, "bake_frame_start", None), 0, 1000000, 1
+        getattr(settings, "bake_frame_start", None), BAKE_FRAME_MIN, BAKE_FRAME_MAX, 1
     )
     end = _clip_bake_iteration_value(
-        getattr(settings, "bake_frame_end", None), 0, 1000000, 250
+        getattr(settings, "bake_frame_end", None), BAKE_FRAME_MIN, BAKE_FRAME_MAX, 250
     )
     if end < start:
         end = start
@@ -1232,9 +1552,19 @@ def _rbs_load_post(_dummy):
             return
     if scene is None:
         return
+    _invalidate_ui_cache()
+    # Always clear stale transient bake-to-frames UI flags saved by older builds.
+    for scn in getattr(bpy.data, "scenes", ()):
+        scn_settings = getattr(scn, "rbs_settings", None)
+        if scn_settings is not None and getattr(scn_settings, "frames_bake_running", False):
+            scn_settings.frames_bake_running = False
+            scn_settings.frames_bake_progress = 0.0
+            scn_settings.frames_bake_status = ""
     _migrate_spring_parameter_scale()
     generated = any(obj.get("rbs_generated") for obj in bpy.data.objects)
-    if not generated and scene.rigidbody_world is None:
+    # Never create RBS collections or alter Rigid Body World solver steps in
+    # unrelated .blend files that merely contain non-RBS rigid bodies.
+    if not generated:
         return
     physics_collections()
     _migrate_generated_physics_objects()
@@ -1245,18 +1575,16 @@ def _rbs_load_post(_dummy):
     _remove_nonphysics_rigid_bodies()
     _normalize_body_collision_masks()
     _sync_collider_layers()
-    _prepare_initial_follow_states(scene)
     for armature in (obj for obj in bpy.data.objects if obj.type == "ARMATURE"):
         ik_bones = _generated_ik_chain_bones(armature)
         if ik_bones:
             _restore_ik_colliders(armature)
     _sync_bake_iteration_settings_from_world(scene)
     _sync_bake_frame_range_from_cache(scene)
-    # _prepare_initial_follow_states re-arms the one-frame hold above, which
-    # leaves body proxies on "Animated".  Such a body is kinematic: it neither
-    # follows its bone nor simulates, so the invariant is re-asserted here too.
+    # Keep dynamic bodies non-kinematic on file load so baked/live runs do not freeze.
     _normalize_rigid_body_animation()
     _configure_rigidbody_world_contact()
+    _invalidate_ui_cache()
 
 
 @persistent
@@ -1323,6 +1651,8 @@ def _rbs_deferred_repair():
     if getattr(bpy.context, "scene", None) is None:
         return 0.1
     _rbs_load_post(None)
+    if not any(obj.get("rbs_generated") for obj in bpy.data.objects):
+        return None
     active = bpy.context.object
     active_name = active.name if active is not None else None
     selected_names = [obj.name for obj in bpy.context.selected_objects]
@@ -1387,7 +1717,24 @@ def _make_box_mesh(name, radius, length, start_y=0.0):
     mesh = bpy.data.meshes.new(name + "_Mesh")
     mesh.from_pydata(verts, [], faces)
     mesh.update()
+    mesh["rbs_generated"] = True
     return mesh
+
+
+def _rebuild_box_mesh_vertices(mesh, radius, length, start_y=0.0):
+    """Resize an existing 8-vertex RBS box mesh in place without recreating objects."""
+    if mesh is None or len(mesh.vertices) != 8:
+        return False
+    r = max(float(radius), 0.001)
+    end_y = float(start_y) + max(float(length), 0.001)
+    coords = (
+        (-r, start_y, -r), (r, start_y, -r), (r, start_y, r), (-r, start_y, r),
+        (-r, end_y, -r), (r, end_y, -r), (r, end_y, r), (-r, end_y, r),
+    )
+    for vertex, co in zip(mesh.vertices, coords):
+        vertex.co = co
+    mesh.update()
+    return True
 
 
 def _make_capsule_mesh(name, radius, length, start_y=0.0, segments=16, hemisphere_rings=4):
@@ -1456,6 +1803,7 @@ def _make_capsule_mesh(name, radius, length, start_y=0.0, segments=16, hemispher
     mesh = bpy.data.meshes.new(name + "_Mesh")
     mesh.from_pydata(verts, [], faces)
     mesh.update()
+    mesh["rbs_generated"] = True
     return mesh
 
 
@@ -1578,11 +1926,14 @@ def _update_dynamic_root_anchors(structural=True):
             # ``rbs_bone`` was used by the first dynamic-anchor prototype.
             # Prefer the explicit follow-bone metadata but keep old files
             # readable until the migration pass has run.
-            follow_bone_name = str(
-                anchor.get("rbs_follow_bone", "")
-                or anchor.get("rbs_bone", "")
-                or ""
-            )
+            if "rbs_follow_bone" in anchor:
+                # Explicit empty string means follow the armature object itself
+                # (top-level root bone or simulated upstream parent). Do NOT
+                # fall back to rbs_bone via `or`, which double-multiplied the
+                # root bone's rotation matrix.
+                follow_bone_name = str(anchor.get("rbs_follow_bone") or "")
+            else:
+                follow_bone_name = str(anchor.get("rbs_bone") or "")
             pose_bone = (
                 armature.pose.bones.get(follow_bone_name)
                 if follow_bone_name
@@ -1663,6 +2014,8 @@ def _make_root_follow_target(armature, root_bone, body, collection, chain_id="")
         collection.objects.link(target)
         _link_to_physics_root(target)
     target.matrix_world = body.matrix_world.copy()
+    target.location = body.matrix_world.translation.copy()
+    bpy.context.view_layer.update()
     target["rbs_generated"] = True
     target["rbs_kind"] = "ROOT_FOLLOW"
     target["rbs_armature"] = armature.name
@@ -1929,6 +2282,9 @@ def _sync_pending_initial_follow():
 
 @persistent
 def _rbs_depsgraph_update_post(scene, _depsgraph):
+    # Skip while build_chain is assembling half-built anchors/bodies/joints.
+    if _SUSPEND_FOLLOW_DEPTH > 0:
+        return
     # Never write from a bake job thread; see _on_main_thread.
     if not _on_main_thread():
         return
@@ -2174,6 +2530,7 @@ def _make_body_proxy(
     obj["rbs_kind"] = "BODY"
     obj["rbs_armature"] = armature.name
     obj["rbs_bone"] = pose_bone.name
+    obj["rbs_radius"] = float(radius)
     obj["rbs_length_scale"] = length_scale
     obj["rbs_full_length"] = full_length
     # Per-bone collision layers are intentionally not used.  Keep the legacy
@@ -2332,7 +2689,7 @@ def _migrate_body_limit_distance_constraints(armature_name=None, distance=None):
         )
     ]
     for obj in legacy_helpers:
-        bpy.data.objects.remove(obj, do_unlink=True)
+        _remove_object_and_orphan_data(obj)
     # Delete only reference armatures generated by this add-on. An imported
     # second armature without this marker is never touched.
     references = [
@@ -2345,7 +2702,7 @@ def _migrate_body_limit_distance_constraints(armature_name=None, distance=None):
         )
     ]
     for obj in references:
-        bpy.data.objects.remove(obj, do_unlink=True)
+        _remove_object_and_orphan_data(obj)
 
 
 def _make_body_driver_targets(proxy, armature, pose_bone, full_length, collection):
@@ -2468,47 +2825,85 @@ def _make_anchor(armature, root_bone, collection, initial_world_matrix=None):
     return anchor
 
 
-def _make_constraint(name, object1, object2, location, collection, stiffness, damping, disable_collisions=True, max_distance=None):
-    # Constraint operators do support Empty objects, but a small mesh proxy is
-    # more reliable in background mode and remains easy to select in the UI.
-    empty = bpy.data.objects.new(name, _make_box_mesh(name, 0.025, 0.05))
+def _apply_constraint_angle_limits(constraint_obj, enabled, swing_rad, twist_rad):
+    """Apply Bullet-safe angular swing (X/Z) and twist (Y) limits on a joint."""
+    con = getattr(constraint_obj, "rigid_body_constraint", None)
+    if con is None:
+        return
+    swing, twist = _clamp_swing_twist_rad(swing_rad, twist_rad)
+    flag = bool(enabled)
+    con.use_limit_ang_x = flag
+    con.use_limit_ang_z = flag
+    con.use_limit_ang_y = flag
+    if flag:
+        con.limit_ang_x_lower = -swing
+        con.limit_ang_x_upper = swing
+        con.limit_ang_z_lower = -swing
+        con.limit_ang_z_upper = swing
+        con.limit_ang_y_lower = -twist
+        con.limit_ang_y_upper = twist
+    constraint_obj["rbs_use_angle_limit"] = flag
+    constraint_obj["rbs_max_swing_rad"] = swing
+    constraint_obj["rbs_max_twist_rad"] = twist
+
+
+def _make_constraint(
+    name,
+    object1,
+    object2,
+    location,
+    collection,
+    stiffness,
+    damping,
+    disable_collisions=True,
+    max_distance=None,
+    rotation_quaternion=None,
+    use_angle_limit=False,
+    max_swing_rad=None,
+    max_twist_rad=None,
+    ang_stiffness=None,
+    ang_damping=None,
+    is_root_joint=False,
+):
+    # Share one tiny mesh across every joint helper instead of allocating a
+    # separate Mesh datablock per bone junction.
+    empty = bpy.data.objects.new(name, _shared_constraint_mesh())
+    empty.rotation_mode = "QUATERNION"
     empty.location = location
+    aligned = rotation_quaternion is not None
+    rot_q = rotation_quaternion.normalized() if aligned else Quaternion((1.0, 0.0, 0.0, 0.0))
+    empty.rotation_quaternion = rot_q
     collection.objects.link(empty)
     _link_to_physics_root(empty)
-    # Constraint empties use a rigid-body *constraint*, not a rigid-body
-    # object.  Adding an object rigid body here would make the empty collide
-    # with the simulated bodies in some Blender versions.
+    # Constraint helpers use a rigid-body *constraint*, not a rigid-body object.
     _activate(empty)
     bpy.ops.rigidbody.constraint_add()
-    # Blender can retain/add a rigid-body component on the helper mesh when a
-    # file was created by an older build.  The helper must only carry the
-    # rigid-body constraint; an extra ACTIVE body would enter the collision
-    # world and interfere with the actual chain/collider contact.
     if empty.rigid_body is not None:
         bpy.ops.rigidbody.object_remove()
-    # The rigid-body constraint operator can reset an object's transform to
-    # the 3D cursor.  Restore the requested world-space pivot after adding
-    # the constraint so its spring endpoints are initialized at the bone
-    # junction rather than at the scene origin.
+    # Restore requested world pivot and local bone-aligned orientation after
+    # constraint_add (which can reset the transform to the 3D cursor).
     empty.location = location
+    empty.rotation_mode = "QUATERNION"
+    empty.rotation_quaternion = rot_q
     bpy.context.view_layer.update()
     con = empty.rigid_body_constraint
     con.type = "GENERIC_SPRING"
     con.object1 = object1
     con.object2 = object2
     con.disable_collisions = disable_collisions
+    lin_stiff = max(float(stiffness), 0.0)
+    lin_damp = max(float(damping), 0.0)
+    a_stiff = lin_stiff if ang_stiffness is None else max(float(ang_stiffness), 0.0)
+    a_damp = lin_damp if ang_damping is None else max(float(ang_damping), 0.0)
     for axis in "xyz":
         setattr(con, f"use_spring_{axis}", True)
-        setattr(con, f"spring_stiffness_{axis}", stiffness)
-        setattr(con, f"spring_damping_{axis}", damping)
+        setattr(con, f"spring_stiffness_{axis}", lin_stiff)
+        setattr(con, f"spring_damping_{axis}", lin_damp)
     for axis in "xyz":
         setattr(con, f"use_spring_ang_{axis}", True)
-        setattr(con, f"spring_stiffness_ang_{axis}", stiffness)
-        setattr(con, f"spring_damping_ang_{axis}", damping)
+        setattr(con, f"spring_stiffness_ang_{axis}", a_stiff)
+        setattr(con, f"spring_damping_ang_{axis}", a_damp)
     if max_distance is not None:
-        # MMD-style joints keep translation close to the rest-frame joint and
-        # let the angular springs provide the visible chain motion. Unlike an
-        # object LIMIT_DISTANCE target, this edge never reads a driven bone.
         distance = max(float(max_distance), 0.0)
         for axis in "xyz":
             setattr(con, f"use_limit_lin_{axis}", True)
@@ -2516,10 +2911,15 @@ def _make_constraint(name, object1, object2, location, collection, stiffness, da
             setattr(con, f"limit_lin_{axis}_upper", distance)
         empty["rbs_max_distance"] = distance
         empty["rbs_joint_limit"] = True
+    swing_val = math.radians(45.0) if max_swing_rad is None else max_swing_rad
+    twist_val = math.radians(15.0) if max_twist_rad is None else max_twist_rad
+    _apply_constraint_angle_limits(empty, use_angle_limit, swing_val, twist_val)
     _set_display_visibility(empty, False)
     empty["rbs_generated"] = True
     empty["rbs_kind"] = "CONSTRAINT"
     empty["rbs_armature"] = object1.get("rbs_armature", "")
+    empty["rbs_joint_aligned"] = aligned
+    empty["rbs_is_root_joint"] = bool(is_root_joint)
     return empty
 
 
@@ -2599,11 +2999,85 @@ def _ensure_damped_follow_constraint(armature, pose_bone, target, strength, over
     return constraint, created
 
 
-def _add_pose_driver(pose_bone, head_target, tail_target):
+def _bone_connected_to_parent_rest(pose_bone):
+    """Return True when ``pose_bone`` head rests on its parent bone tail."""
+    parent = getattr(pose_bone, "parent", None)
+    if parent is None:
+        return False
+    if bool(getattr(pose_bone.bone, "use_connect", False)):
+        return True
+    try:
+        return (pose_bone.bone.head_local - parent.bone.tail_local).length < 1e-4
+    except (AttributeError, TypeError):
+        return False
+
+
+def _apply_pose_angle_clamp(
+    armature,
+    pose_bone,
+    enabled,
+    swing_rad,
+    twist_rad,
+    keep_connected=False,
+    head_target=None,
+):
+    """Add/update/remove hard local LIMIT_ROTATION clamp and anti-detachment hook."""
+    if pose_bone is None:
+        return None
     for old in list(pose_bone.constraints):
-        # Keep the IK module independent from rigid-body regeneration.  The
-        # old implementation removed every generated-looking constraint and
-        # silently deleted RBS_IK_* constraints when a chain was rebuilt.
+        if old.name == SIMULATION_LIMIT_ROTATION_NAME:
+            pose_bone.constraints.remove(old)
+
+    loc_con = pose_bone.constraints.get(f"{PREFIX}SIMULATION_LOCATION")
+    flag = bool(enabled)
+    swing, twist = _clamp_swing_twist_rad(swing_rad, twist_rad)
+    limit = None
+    if flag:
+        limit = pose_bone.constraints.new("LIMIT_ROTATION")
+        limit.name = SIMULATION_LIMIT_ROTATION_NAME
+        limit.owner_space = "LOCAL"
+        if hasattr(limit, "euler_order"):
+            limit.euler_order = "XYZ"
+        limit.use_transform_limit = False
+        limit.use_limit_x = True
+        limit.use_limit_y = True
+        limit.use_limit_z = True
+        limit.min_x = -swing
+        limit.max_x = swing
+        limit.min_z = -swing
+        limit.max_z = swing
+        limit.min_y = -twist
+        limit.max_y = twist
+        limit.influence = 1.0
+        if (
+            loc_con is not None
+            and keep_connected
+            and armature is not None
+            and _bone_connected_to_parent_rest(pose_bone)
+        ):
+            loc_con.target = armature
+            loc_con.subtarget = pose_bone.parent.name
+            loc_con.head_tail = 1.0
+    else:
+        if loc_con is not None and head_target is not None:
+            loc_con.target = head_target
+            loc_con.subtarget = ""
+            loc_con.head_tail = 0.0
+    return limit
+
+
+def _add_pose_driver(
+    pose_bone,
+    head_target,
+    tail_target,
+    armature=None,
+    use_pose_angle_clamp=False,
+    max_swing_rad=None,
+    max_twist_rad=None,
+    keep_connected=False,
+):
+    for old in list(pose_bone.constraints):
+        # Keep the IK module independent from rigid-body regeneration.
         if old.name.startswith(f"{PREFIX}SIMULATION"):
             pose_bone.constraints.remove(old)
     location = pose_bone.constraints.new("COPY_LOCATION")
@@ -2619,6 +3093,18 @@ def _add_pose_driver(pose_bone, head_target, tail_target):
     rotation.owner_space = "WORLD"
     rotation.track_axis = "TRACK_Y"
     rotation.influence = 1.0
+    if use_pose_angle_clamp:
+        swing_val = math.radians(45.0) if max_swing_rad is None else max_swing_rad
+        twist_val = math.radians(15.0) if max_twist_rad is None else max_twist_rad
+        _apply_pose_angle_clamp(
+            armature,
+            pose_bone,
+            True,
+            swing_val,
+            twist_val,
+            keep_connected=keep_connected,
+            head_target=head_target,
+        )
     return location
 
 
@@ -2744,21 +3230,27 @@ def _remove_chain_for_build(armature, chain, root_bone):
             if rbcon and (rbcon.object1 in candidate_set or rbcon.object2 in candidate_set):
                 candidates.append(obj)
 
+    affected_bones = set(bone_names)
     for pb in armature.pose.bones:
+        if pb.name in affected_bones:
+            continue
+        for con in pb.constraints:
+            if con.name.startswith(f"{PREFIX}SIMULATION") and getattr(con, "target", None) in candidate_set:
+                affected_bones.add(pb.name)
+                break
+    for pb in armature.pose.bones:
+        if pb.name not in affected_bones:
+            continue
         for con in list(pb.constraints):
-            if not con.name.startswith(f"{PREFIX}SIMULATION"):
-                continue
-            target = getattr(con, "target", None)
-            # The selected bones are rebuilt directly.  A shortened rebuild
-            # also needs to remove simulation constraints on old tail bones
-            # whose driver targets are part of the replaced chain.
-            if pb.name in bone_names or target in candidate_set:
+            if con.name.startswith(f"{PREFIX}SIMULATION"):
                 pb.constraints.remove(con)
     # Keep the chain-owned root DAMPED_TRACK while rebuilding. Its target is
     # replaced below, which lets a hidden constraint be reused instead of
     # creating a second one. Explicit delete operators remove it separately.
     for obj in set(candidates):
-        bpy.data.objects.remove(obj, do_unlink=True)
+        _remove_object_and_orphan_data(obj)
+    _cleanup_unused_shared_constraint_mesh()
+    _invalidate_ui_cache()
 
 
 def _remove_generated(armature_name=None, object_kinds=None, constraint_prefixes=()):
@@ -2777,7 +3269,9 @@ def _remove_generated(armature_name=None, object_kinds=None, constraint_prefixes
             continue
         if object_kinds is not None and obj.get("rbs_kind") not in object_kinds:
             continue
-        bpy.data.objects.remove(obj, do_unlink=True)
+        _remove_object_and_orphan_data(obj)
+    _cleanup_unused_shared_constraint_mesh()
+    _invalidate_ui_cache()
     # Remove empty generated collections only when clearing everything.
     if armature_name is None:
         for name in (ROOT_COLLECTION, BODIES_COLLECTION, COLLIDERS_COLLECTION):
@@ -2901,15 +3395,25 @@ def _remove_selected_chain_generated(armature, bone_name):
         ):
             candidates.add(obj)
 
+    affected = {bone_name}
     for pose_bone in armature.pose.bones:
+        if pose_bone.name in affected:
+            continue
+        for constraint in pose_bone.constraints:
+            if constraint.name.startswith(f"{PREFIX}SIMULATION") and getattr(constraint, "target", None) in candidates:
+                affected.add(pose_bone.name)
+                break
+    for pose_bone in armature.pose.bones:
+        if pose_bone.name not in affected:
+            continue
         for constraint in list(pose_bone.constraints):
-            if not constraint.name.startswith(f"{PREFIX}SIMULATION"):
-                continue
-            if pose_bone.name == bone_name or getattr(constraint, "target", None) in candidates:
+            if constraint.name.startswith(f"{PREFIX}SIMULATION"):
                 pose_bone.constraints.remove(constraint)
     for obj in candidates:
-        bpy.data.objects.remove(obj, do_unlink=True)
+        _remove_object_and_orphan_data(obj)
+    _cleanup_unused_shared_constraint_mesh()
     _restore_colliders_on_unsimulated_bones(armature)
+    _invalidate_ui_cache()
     return len(candidates)
 
 
@@ -2923,7 +3427,8 @@ def _remove_selected_colliders(armature, bone_name):
         and obj.get("rbs_bone") == bone_name
     ]
     for obj in candidates:
-        bpy.data.objects.remove(obj, do_unlink=True)
+        _remove_object_and_orphan_data(obj)
+    _invalidate_ui_cache()
     return len(candidates)
 
 
@@ -3016,8 +3521,9 @@ def _remove_ik_generated_for_bone(armature, bone_name):
             and obj.get("rbs_kind") == "IK_SHAPE"
             and obj.get("rbs_bone") in remove_names
         ):
-            bpy.data.objects.remove(obj, do_unlink=True)
+            _remove_object_and_orphan_data(obj)
     _restore_helpers_after_ik(armature)
+    _invalidate_ui_cache()
     return len(remove_names) + removed_constraints
 
 
@@ -3048,7 +3554,8 @@ def _remove_ik_generated(armature):
             and obj.get("rbs_armature") == armature.name
             and obj.get("rbs_kind") == "IK_SHAPE"
         ):
-            bpy.data.objects.remove(obj, do_unlink=True)
+            _remove_object_and_orphan_data(obj)
+    _invalidate_ui_cache()
 
 
 def _selected_chain(armature, root):

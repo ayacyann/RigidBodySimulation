@@ -27,11 +27,27 @@ from datetime import datetime, timedelta
 # itself is never restricted.
 LONG_BAKE_WARN_FRAMES = 300
 # The estimate slices over 5-10 frames, which is what the button promises.
-PROBE_MIN_SAMPLES = 10
-PROBE_MAX_SAMPLES = 30
+PROBE_MIN_SAMPLES = 5
+PROBE_MAX_SAMPLES = 10
 
 
-def _timed_probe_bake(settings, frame_start, probe_end):
+def _free_rigidbody_cache(context, point_cache):
+    override = {"point_cache": point_cache}
+    if getattr(context, "scene", None) is not None:
+        override["scene"] = context.scene
+    with context.temp_override(**override):
+        return bpy.ops.ptcache.free_bake()
+
+
+def _bake_rigidbody_cache(context, point_cache):
+    override = {"point_cache": point_cache}
+    if getattr(context, "scene", None) is not None:
+        override["scene"] = context.scene
+    with context.temp_override(**override):
+        return bpy.ops.ptcache.bake(bake=True)
+
+
+def _timed_probe_bake(context, settings, point_cache, frame_start, probe_end):
     """Free the bake, then bake ``frame_start..probe_end``; return (seconds, frames).
 
     The cache is freed first on purpose.  Blender reuses an already baked cache
@@ -41,24 +57,25 @@ def _timed_probe_bake(settings, frame_start, probe_end):
     guarantees the probe leaves no cache behind for the real bake to reuse.
     """
     saved_end = int(settings.bake_frame_end)
-    settings.bake_frame_end = probe_end
     count = max(int(probe_end) - frame_start + 1, 1)
     elapsed = 0.0
     result = {"CANCELLED"}
     try:
-        bpy.ops.ptcache.free_bake_all()
+        settings.bake_frame_end = probe_end
+        _free_rigidbody_cache(context, point_cache)
         started = time.perf_counter()
-        result = bpy.ops.ptcache.bake_all(bake=True)
+        result = _bake_rigidbody_cache(context, point_cache)
         elapsed = time.perf_counter() - started
     except RuntimeError:
         pass
-    settings.bake_frame_end = saved_end
+    finally:
+        settings.bake_frame_end = saved_end
     if "CANCELLED" in result:
         return None, count
     return elapsed, count
 
 
-def _probe_bake_cost(settings, frame_start, frame_end, samples):
+def _probe_bake_cost(context, settings, point_cache, frame_start, frame_end, samples):
     """Predict ``(setup_seconds, seconds_per_frame)`` for the real bake.
 
     Blender exposes neither progress nor timing for a bake and the point cache
@@ -68,9 +85,13 @@ def _probe_bake_cost(settings, frame_start, frame_end, samples):
     enough frames to stay well above timer noise, and the per-frame value falls
     back to the measured average rather than ever reporting zero.
     """
-    one_seconds, _one_count = _timed_probe_bake(settings, frame_start, frame_start)
+    one_seconds, _one_count = _timed_probe_bake(
+        context, settings, point_cache, frame_start, frame_start
+    )
     long_end = min(frame_start + samples - 1, frame_end)
-    long_seconds, long_count = _timed_probe_bake(settings, frame_start, long_end)
+    long_seconds, long_count = _timed_probe_bake(
+        context, settings, point_cache, frame_start, long_end
+    )
     if long_seconds is None:
         return None
     per_frame = 0.0
@@ -89,32 +110,42 @@ def _probe_samples(frames):
     return max(PROBE_MIN_SAMPLES, min(PROBE_MAX_SAMPLES, frames // 10))
 
 
-def _store_estimate(settings, frames, setup, per_frame):
+def _store_estimate(
+    scene, settings, frame_start, frame_end, setup, per_frame, context=None
+):
     """Write the prediction onto the scene so the sidebar can show it."""
+    frames = max(int(frame_end) - int(frame_start) + 1, 1)
     total = setup + per_frame * frames
     finish = datetime.now() + timedelta(seconds=total)
     settings.bake_frame_seconds = per_frame
     settings.bake_estimate_frames = frames
+    settings.bake_estimate_signature = _bake_estimate_signature(
+        scene, frame_start, frame_end
+    )
     settings.bake_estimate_text = (
-        (
-            f"{1.0 / per_frame:.1f}帧/秒 · "
-            f"{_format_duration(total).replace(' ', '')}"
-            f" → {finish.strftime('%H:%M:%S')}"
-        )
+        f"{_format_duration(total, context).replace(' ', '')} → "
+        f"{finish.strftime('%H:%M:%S')}"
         if per_frame > 0.0
         else ""
     )
     return total, finish
 
 
-def _measure_and_store_estimate(settings, frame_start, frame_end, frames):
+def _measure_and_store_estimate(
+    context, scene, settings, point_cache, frame_start, frame_end
+):
     """Time 5-10 baked frames, store the prediction and return its report text."""
+    frames = max(int(frame_end) - int(frame_start) + 1, 1)
     samples = _probe_samples(frames)
-    measured = _probe_bake_cost(settings, frame_start, frame_end, samples)
+    measured = _probe_bake_cost(
+        context, settings, point_cache, frame_start, frame_end, samples
+    )
     if not measured:
         return ""
     setup, per_frame = measured
-    total, finish = _store_estimate(settings, frames, setup, per_frame)
+    total, finish = _store_estimate(
+        scene, settings, frame_start, frame_end, setup, per_frame, context
+    )
     fps = 1.0 / per_frame if per_frame > 0.0 else 0.0
     verbose = (
         f"预烘焙 {samples} 帧测速：约 {fps:.1f} 帧/秒"
@@ -168,26 +199,30 @@ class AYARBS_OT_estimate_bake_cache(bpy.types.Operator):
         frames = frame_end - frame_start + 1
 
         samples = _probe_samples(frames)
-        measured = _probe_bake_cost(settings, frame_start, frame_end, samples)
-        # The probe cache is only there to be timed; drop it so nothing is left
-        # for the real bake to reuse.
+        measured = _probe_bake_cost(
+            context, settings, point_cache, frame_start, frame_end, samples
+        )
+        # Leave the rigid-body cache clear after timing the probe slices.
         try:
-            bpy.ops.ptcache.free_bake_all()
+            _free_rigidbody_cache(context, point_cache)
         except RuntimeError:
             pass
         if not measured:
             settings.bake_estimate_text = ""
             settings.bake_estimate_frames = 0
+            settings.bake_estimate_signature = ""
             self.report({"ERROR"}, "预烘焙测速失败")
             return {"CANCELLED"}
 
         setup, per_frame = measured
-        total, finish = _store_estimate(settings, frames, setup, per_frame)
+        total, finish = _store_estimate(
+            scene, settings, frame_start, frame_end, setup, per_frame, context
+        )
         fps = 1.0 / per_frame if per_frame > 0.0 else 0.0
         verbose = (
             f"预烘焙 {samples} 帧测速：约 {fps:.1f} 帧/秒"
             f"（{per_frame:.3f} 秒/帧，固定开销 {setup:.2f} 秒）"
-            f"→ {frames} 帧预计总耗时 {_format_duration(total)}，"
+            f"→ {frames} 帧预计总耗时 {_format_duration(total, context)}，"
             f"预计 {finish.strftime('%H:%M:%S')} 完成（已清除预烘焙结果）"
         )
         print("RBS bake estimate: " + verbose)
@@ -224,8 +259,9 @@ class AYARBS_OT_bake_rigid_body_cache(bpy.types.Operator):
         # The panel is the single source of truth: the cache frame range and the
         # two iteration values are written to the very settings Blender's own
         # Bake reads, so both bakes cover the same frames with the same solver.
-        _apply_bake_frame_range(settings, context)
-        _apply_bake_iteration_settings(settings, context)
+        if settings is not None:
+            _apply_bake_frame_range(settings, context)
+            _apply_bake_iteration_settings(settings, context)
 
         # A body left on "Animated" is baked as a static input, so the cached
         # chain would come out frozen.  Normalize everything before the bake.
@@ -246,10 +282,14 @@ class AYARBS_OT_bake_rigid_body_cache(bpy.types.Operator):
         frames = frame_end - frame_start + 1
         if frames > LONG_BAKE_WARN_FRAMES:
             predicted = ""
-            if settings is not None and settings.bake_estimate_frames == frames:
+            if (
+                settings is not None
+                and settings.bake_estimate_signature
+                == _bake_estimate_signature(scene, frame_start, frame_end, world)
+            ):
                 total = settings.bake_frame_seconds * frames
                 if total > 0.0:
-                    predicted = f"，按上次预估约 {_format_duration(total)}"
+                    predicted = f"，按上次预估约 {_format_duration(total, context)}"
             self.report(
                 {"WARNING"},
                 f"即将烘焙 {frames} 帧{predicted}：同步烘焙期间界面无响应，"
@@ -261,23 +301,10 @@ class AYARBS_OT_bake_rigid_body_cache(bpy.types.Operator):
             f"求解器迭代次数 {world.solver_iterations}）"
         )
 
-        # --- prediction ------------------------------------------------------
-        # The sidebar can only update once an operator returns, so the estimate
-        # is measured by its own button ("预估耗时") and stored on the scene; this
-        # bake reuses that number and only measures when the range changed since.
-        if (
-            settings.bake_estimate_frames != frames
-            or settings.bake_frame_seconds <= 0.0
-        ):
-            estimate = _measure_and_store_estimate(
-                settings, frame_start, frame_end, frames
-            )
-            if estimate:
-                self.report({"INFO"}, estimate)
-        # The probe left a cache for its slice; drop it so the real bake
-        # simulates every frame from scratch instead of reusing those frames.
+        # A probe is run only when the user explicitly requests an estimate.
+        # Clear any probe cache before simulating the complete range from scratch.
         try:
-            bpy.ops.ptcache.free_bake_all()
+            _free_rigidbody_cache(context, point_cache)
         except RuntimeError:
             pass
 
@@ -285,7 +312,7 @@ class AYARBS_OT_bake_rigid_body_cache(bpy.types.Operator):
         set_status = getattr(workspace, "status_text_set", None)
         if callable(set_status):
             status = f"正在烘焙刚体缓存 {detail} …"
-            if settings.bake_estimate_text:
+            if settings is not None and settings.bake_estimate_text:
                 status = f"{status}｜{settings.bake_estimate_text}"
             try:
                 set_status(status)
@@ -293,7 +320,7 @@ class AYARBS_OT_bake_rigid_body_cache(bpy.types.Operator):
                 set_status = None
         bake_started = time.perf_counter()
         try:
-            result = bpy.ops.ptcache.bake_all(bake=True)
+            result = _bake_rigidbody_cache(context, point_cache)
         finally:
             elapsed_total = time.perf_counter() - bake_started
             if callable(set_status):
@@ -312,7 +339,7 @@ class AYARBS_OT_bake_rigid_body_cache(bpy.types.Operator):
                 "烘焙已执行，但刚体缓存仍为空：该刚体世界可能没有任何刚体",
             )
             return {"FINISHED"}
-        actual = f"实际耗时 {_format_duration(elapsed_total)}"
+        actual = f"实际耗时 {_format_duration(elapsed_total, context)}"
         print(f"RBS bake finished: {detail}, {actual}")
         self.report({"INFO"}, f"已烘焙{detail}，{actual}")
         return {"FINISHED"}
@@ -339,10 +366,13 @@ class AYARBS_OT_delete_bake(bpy.types.Operator):
             return {"CANCELLED"}
         world = scene.rigidbody_world
         point_cache = getattr(world, "point_cache", None)
+        if point_cache is None:
+            self.report({"WARNING"}, "当前刚体世界没有点缓存")
+            return {"CANCELLED"}
         was_baked = bool(getattr(point_cache, "is_baked", False))
 
         try:
-            result = bpy.ops.ptcache.free_bake_all()
+            result = _free_rigidbody_cache(context, point_cache)
         except RuntimeError as exc:
             self.report({"ERROR"}, f"删除烘焙失败：{exc}")
             return {"CANCELLED"}
@@ -355,4 +385,30 @@ class AYARBS_OT_delete_bake(bpy.types.Operator):
             self.report({"INFO"}, "已删除刚体缓存烘焙")
         else:
             self.report({"INFO"}, "刚体缓存当前没有烘焙结果")
+        return {"FINISHED"}
+
+
+class AYARBS_OT_sync_scene_frame_range(bpy.types.Operator):
+    bl_idname = "rbs.sync_scene_frame_range"
+    bl_label = "同步场景帧范围"
+    bl_description = (
+        "Copy scene start/end frames into the rigid-body cache range, "
+        "subtracting preroll frames (supports negative start frames)"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None and hasattr(context.scene, "rbs_settings")
+
+    def execute(self, context):
+        scene = context.scene
+        settings = scene.rbs_settings
+        preroll = int(getattr(settings, "bake_preroll_frames", 0))
+        start = max(BAKE_FRAME_MIN, int(scene.frame_start) - preroll)
+        end = max(start, min(BAKE_FRAME_MAX, int(scene.frame_end)))
+        settings.bake_frame_start = start
+        settings.bake_frame_end = end
+        _apply_bake_frame_range(settings, context)
+        self.report({"INFO"}, f"已同步场景帧范围：{start}–{end}（含 {preroll} 帧预热）")
         return {"FINISHED"}

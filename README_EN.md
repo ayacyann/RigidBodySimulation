@@ -1,19 +1,38 @@
 # Rigid Body Simulation
 
-> Blender bone-physics helper add-on · **v1.1.4**
+> Blender bone-physics helper add-on · **v1.2.0**
 >
-> Turn bone chains into editable rigid-body simulations, with batch chain creation, bone colliders, IK binding, damped follow, and local rotation transfer.
+> Turn bone chains into editable rigid-body simulations, with batch chain creation, anti-explosion max rotation angles, in-place chain tuning, bone colliders, IK binding, damped follow, and local rotation transfer.
 
 ![Bone rigid-body simulation](images/所有刚体链的模拟效果.gif)
 
+## Compatibility & Verification
 
+> **v1.2.0** is verified with headless end-to-end automated tests on both **Blender 4.2.1 LTS** and **Blender 5.2.0 LTS** (10/10 passing on both). The codebase is now maintained as a single `modules/` source tree; run `python scripts/build_release.py --out-dir dist --verify` to build all four Add-on and Extension release archives.
 
-## ⚠️ Note on the 4.2 build
+## What v1.2.0 adds
 
-> Testing was carried out on **Blender 5.2**. The **`4.2` build has not been tested in
-> practice** (both builds share the same code and differ only in adaptation details).
-> If you hit errors or odd behaviour on Blender 4.2, please report them and I will adapt the
-> build as soon as possible.
+### New: Max Rotation Angle (Dual-Layer Anti-Explosion)
+
+- `GENERIC_SPRING` joints align to the child bone's local axes (`Y` along the bone, `X/Z` as the swing plane), avoiding Bullet's `XYZ` Euler gimbal lock on the middle `Y` axis.
+- Independent **Max Swing Angle (`X/Z`: `0°–170°`)**, **Max Twist Angle (`Y`: `0°–85°`)**, and **Angular Spring Scale** to separate anti-stretch linear springs from angular bend springs. Built-in preset defaults: Default `45°/15°`, Skirt `40°/10°`, Hair `50°/15°`, Ribbon `65°/25°`.
+- Optional **Hard Pose Clamp Fallback**: appends a local `LIMIT_ROTATION` constraint and connects rest-contiguous child bones to their parent tail so bones never flip or detach even during extreme whips.
+- Fixes the low-`follow_strength` root damping blowup (`damping * 10000 / follow` replaced with a bounded `0.5x–2.0x` factor).
+
+### New: Workflow Enhancements & UI Polish
+
+- **In-place chain tuning**: **Pick Chain** and **Apply to Chain** update existing chains (including mass, damping, radius, springs, angle limits, and taper) without rebuilding.
+- **Root-to-Tip Taper**: collapsible tip multipliers for radius, mass, stiffness, and swing angle.
+- **Reversible Mute Physics toggle & cached header stats**: shows chain/body/joint/collider counts and mode (`Physics Active` / `Physics Muted` / `Keyframe Driven`) without per-redraw full-scene scans.
+- **Negative Preroll Frames**: cache start/end lowered to `-100000` with a **Sync Timeline** operator that subtracts preroll frames.
+- **Cross-project JSON Presets**: export/import custom presets across `.blend` files.
+- Restored missing **Delete Selected Bone Chain** and **Defaults** buttons, added top-row **Reset**, added `invoke_confirm` dialogs to all four **Delete All** operators, and localized sub-panel headers.
+
+### Keyframe Bake & Data-Safety Fixes
+
+- **Isolated point caches**: replaced `ptcache.free_bake_all()` / `bake_all()` with `temp_override(point_cache=...)` so Cloth/Particle/SoftBody/Fluid caches stay untouched; probe samples fixed to `5–10` frames; removed duplicate FPS label and added signature-based estimate invalidation.
+- **Non-destructive keyframe bake**: merges `[start, end]` only (preserving outside keys, `scale`, and custom properties); adds **Scope** (`Active Armature` / `Selected Chains` / `All Armatures`), **Rotation Only**, **Frame Step**, **New Action** copy, and **Bake Cache & Keyframes** combo button; supports `AXIS_ANGLE`, quaternion sign continuity, identifier escaping, `foreach_set` bulk writes, synchronous background fallback, `SKIP_SAVE` transient flags, and timer rollback on errors.
+- **Core fixes**: fixed top-level root `rbs_follow_bone == ""` anchor rotation double-multiplication, suspended `depsgraph` follow callbacks while assembling chains, fixed multi-chain `.001` root joint unparenting on reset, fixed `_proxy_collision_profile` `scale²` bug, fixed Blender 4.2+ Extension translation domain collision (`"bl_ext"`), stopped polluting unrelated rigid-body files on load, and purged orphan generated mesh/armature datablocks (plus one shared constraint mesh).
 
 ## What v1.1.4 adds
 

@@ -1,4 +1,4 @@
-"""Registration order for the modular v1.1.3 add-on."""
+"""Registration order for the modular v1.2.0 add-on."""
 
 import bpy
 
@@ -19,12 +19,17 @@ from .ik import (
 from .chain import (
     AYARBS_OT_build_chain,
     AYARBS_OT_apply_collision_layers,
+    AYARBS_OT_pick_chain_settings,
+    AYARBS_OT_apply_chain_settings,
+    AYARBS_OT_toggle_physics_mute,
     AYARBS_OT_reset_body_positions,
     AYARBS_OT_optimize_baked_preview,
     AYARBS_OT_create_damped_follow,
     AYARBS_OT_reset_chain_defaults,
     AYARBS_OT_add_chain_preset,
     AYARBS_OT_remove_chain_preset,
+    AYARBS_OT_export_chain_presets,
+    AYARBS_OT_import_chain_presets,
     AYARBS_OT_toggle_body_proxies,
     AYARBS_OT_remove_chain,
     AYARBS_OT_remove_chain_selected,
@@ -39,11 +44,15 @@ from .bake import (
     AYARBS_OT_bake_rigid_body_cache,
     AYARBS_OT_delete_bake,
     AYARBS_OT_estimate_bake_cache,
+    AYARBS_OT_sync_scene_frame_range,
 )
 from .frames import (
     AYARBS_OT_bake_to_frames,
+    AYARBS_OT_bake_cache_and_frames,
     AYARBS_OT_stop_frames_bake,
     AYARBS_OT_delete_frames_bake,
+    _rbs_load_pre,
+    cancel_active_frames_bake,
 )
 from .rotation_transfer import (
     AYARBS_OT_add_rotation_transfer,
@@ -68,12 +77,17 @@ CLASSES = (
     AYARBS_OT_create_ik_chain,
     AYARBS_OT_build_chain,
     AYARBS_OT_apply_collision_layers,
+    AYARBS_OT_pick_chain_settings,
+    AYARBS_OT_apply_chain_settings,
+    AYARBS_OT_toggle_physics_mute,
     AYARBS_OT_reset_body_positions,
     AYARBS_OT_optimize_baked_preview,
     AYARBS_OT_create_damped_follow,
     AYARBS_OT_reset_chain_defaults,
     AYARBS_OT_add_chain_preset,
     AYARBS_OT_remove_chain_preset,
+    AYARBS_OT_export_chain_presets,
+    AYARBS_OT_import_chain_presets,
     AYARBS_OT_remove_chain_selected,
     AYARBS_OT_add_colliders,
     AYARBS_OT_toggle_colliders,
@@ -81,7 +95,9 @@ CLASSES = (
     AYARBS_OT_bake_rigid_body_cache,
     AYARBS_OT_estimate_bake_cache,
     AYARBS_OT_delete_bake,
+    AYARBS_OT_sync_scene_frame_range,
     AYARBS_OT_bake_to_frames,
+    AYARBS_OT_bake_cache_and_frames,
     AYARBS_OT_stop_frames_bake,
     AYARBS_OT_delete_frames_bake,
     AYARBS_OT_add_rotation_transfer,
@@ -161,9 +177,27 @@ def _find_registered_class(cls):
     return None
 
 
+def _translation_domain():
+    """Return a unique translation key compatible with Blender 4.2+ extensions.
+
+    Under ``bl_ext.<repo>.rigid_body_simulation.modules``, ``split('.')[0]``
+    would return ``'bl_ext'`` and collide with unrelated extensions.
+    """
+    pkg = __package__ or __name__
+    return pkg.rsplit(".", 1)[0] if "." in pkg else pkg
+
+
+def _unregister_translations():
+    try:
+        bpy.app.translations.unregister(_translation_domain())
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        pass
+
+
 def _remove_own_handlers():
     """Remove handlers left by an earlier hot-reloaded copy of this add-on."""
     handler_lists = (
+        bpy.app.handlers.load_pre,
         bpy.app.handlers.load_post,
         bpy.app.handlers.frame_change_post,
         bpy.app.handlers.depsgraph_update_post,
@@ -175,6 +209,11 @@ def _remove_own_handlers():
                     handlers.remove(handler)
                 except (ValueError, RuntimeError):
                     pass
+
+    try:
+        cancel_active_frames_bake(revert=False)
+    except (AttributeError, RuntimeError, ValueError):
+        pass
 
     try:
         if bpy.app.timers.is_registered(_rbs_deferred_repair):
@@ -193,8 +232,19 @@ def _remove_scene_property():
             or getattr(fixed_type, "identifier", "")
             or ""
         )
+        # PointerProperty.fixed_type is an RNA Struct whose __module__ is
+        # bpy_types; resolve the registered Python subclass before checking ownership.
+        owner_cls = None
+        getter = getattr(bpy.types.PropertyGroup, "bl_rna_get_subclass_py", None)
+        if callable(getter) and fixed_name:
+            try:
+                owner_cls = getter(fixed_name, None)
+            except (RuntimeError, TypeError, ValueError):
+                owner_cls = None
+        if owner_cls is None:
+            owner_cls = fixed_type
         if not (
-            _is_own_class(fixed_type)
+            _is_own_class(owner_cls)
             and fixed_name.startswith(("AYARBS_", "RBS_"))
         ):
             return
@@ -211,6 +261,7 @@ def _unregister_own_stale_classes():
     namespace lets us remove only classes owned by this add-on; no generic
     ``bl_rna`` scan or foreign ``RBS_*`` class is ever unloaded.
     """
+    _unregister_translations()
     _remove_scene_property()
     _remove_own_handlers()
     for cls in reversed(CLASSES):
@@ -231,14 +282,15 @@ def register():
     # A Blender extension can be enabled repeatedly without a clean Python
     # interpreter restart. Clear only our own stale RNA classes first.
     _unregister_own_stale_classes()
-    addon_module = __package__.split(".")[0]
     try:
-        bpy.app.translations.register(addon_module, _PROPERTY_TOOLTIP_TRANSLATIONS)
+        bpy.app.translations.register(_translation_domain(), _PROPERTY_TOOLTIP_TRANSLATIONS)
     except (AttributeError, RuntimeError, TypeError, ValueError):
         pass
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.rbs_settings = bpy.props.PointerProperty(type=AYARBS_Settings)
+    if _rbs_load_pre not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(_rbs_load_pre)
     if _rbs_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_rbs_load_post)
     if _rbs_frame_change_post not in bpy.app.handlers.frame_change_post:
@@ -265,7 +317,4 @@ def unregister():
         except (RuntimeError, TypeError, ValueError):
             pass
 
-    try:
-        bpy.app.translations.unregister(__package__.split(".")[0])
-    except (AttributeError, RuntimeError, TypeError, ValueError):
-        pass
+    _unregister_translations()

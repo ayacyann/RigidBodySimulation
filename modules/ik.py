@@ -86,22 +86,26 @@ class AYARBS_OT_create_ik_chain(bpy.types.Operator):
             bpy.context.view_layer.objects.active = arm
             arm.select_set(True)
             bpy.ops.object.mode_set(mode="EDIT")
-            source = arm.data.edit_bones.get(solver_name)
-            if source is None:
-                bpy.ops.object.mode_set(mode="POSE")
-                self.report({"ERROR"}, "无法读取需要IK的骨骼编辑数据")
-                return {"CANCELLED"}
-            direction = source.tail - source.head
-            length = max(direction.length, 0.1)
-            direction.normalize()
-            ik_bone = arm.data.edit_bones.new(f"{PREFIX}IK_{arm.name}_{solver_name}")
-            ik_bone.head = source.tail
-            ik_bone.tail = source.tail + direction * length
-            ik_bone.roll = source.roll
-            ik_bone.use_deform = False
-            ik_bone.parent = None
-            target_name = ik_bone.name
-            bpy.ops.object.mode_set(mode="OBJECT")
+            try:
+                source = arm.data.edit_bones.get(solver_name)
+                if source is None:
+                    self.report({"ERROR"}, "无法读取需要IK的骨骼编辑数据")
+                    return {"CANCELLED"}
+                direction = source.tail - source.head
+                length = max(direction.length, 0.1)
+                direction.normalize()
+                ik_bone = arm.data.edit_bones.new(f"{PREFIX}IK_{arm.name}_{solver_name}")
+                ik_bone.head = source.tail
+                ik_bone.tail = source.tail + direction * length
+                ik_bone.roll = source.roll
+                ik_bone.use_deform = False
+                ik_bone.parent = None
+                target_name = ik_bone.name
+            finally:
+                if arm.mode != "OBJECT":
+                    bpy.ops.object.mode_set(mode="OBJECT")
+                if target_name is None:
+                    bpy.ops.object.mode_set(mode=old_mode)
 
         target_data = arm.data.bones.get(target_name)
         if target_data is not None:
@@ -149,6 +153,10 @@ class AYARBS_OT_create_ik_chain(bpy.types.Operator):
             except (AttributeError, TypeError):
                 pass
 
+        solver_pose = arm.pose.bones.get(solver_name)
+        if solver_pose is None:
+            self.report({"ERROR"}, f"找不到骨骼 {solver_name}")
+            return {"CANCELLED"}
         # Re-creating IK for the same chain replaces only the solver generated
         # by this add-on and leaves other constraints untouched.
         for old in list(solver_pose.constraints):
@@ -202,19 +210,17 @@ class AYARBS_OT_remove_ik(bpy.types.Operator):
     bl_label = "删除所有IK骨骼"
     bl_options = {"REGISTER", "UNDO"}
 
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
     def execute(self, context):
         arm = context.object if context.object and context.object.type == "ARMATURE" else None
         if arm is None:
             self.report({"WARNING"}, "请先选择一个骨架")
             return {"CANCELLED"}
-        old_mode = arm.mode
-        if old_mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-        _remove_ik_generated(arm)
-        _restore_helpers_after_ik(arm)
-        if old_mode != "OBJECT":
-            bpy.context.view_layer.objects.active = arm
-            bpy.ops.object.mode_set(mode=old_mode)
+        with _preserve_object_mode(context, arm):
+            _remove_ik_generated(arm)
+            _restore_helpers_after_ik(arm)
         self.report({"INFO"}, "已删除当前骨架的所有IK骨骼和IK约束")
         return {"FINISHED"}
 
@@ -232,13 +238,8 @@ class AYARBS_OT_remove_ik_selected(bpy.types.Operator):
         if not bone_name:
             self.report({"WARNING"}, "请在姿态模式下选择一根骨骼")
             return {"CANCELLED"}
-        old_mode = arm.mode
-        if old_mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-        removed = _remove_ik_generated_for_bone(arm, bone_name)
-        if old_mode != "OBJECT":
-            bpy.context.view_layer.objects.active = arm
-            bpy.ops.object.mode_set(mode=old_mode)
+        with _preserve_object_mode(context, arm):
+            removed = _remove_ik_generated_for_bone(arm, bone_name)
         if not removed:
             self.report({"WARNING"}, f"骨骼 {bone_name} 没有找到IK骨骼")
             return {"CANCELLED"}

@@ -1,11 +1,9 @@
-"""Sidebar layout for Rigid Body Simulation.
+"""Sidebar layout for Rigid Body Simulation v1.2.0.
 
-The sidebar is split into collapsible sub-panels, the same interaction MMD Tools
-uses: the parent panel is the "Rigid Body Simulation" tab and every feature is a
-child section whose header can be clicked to collapse or expand it.  The bake
-section is open by default because it is the one a user reaches for most, and the
-proxy/collider visibility toggles live there so the chain and the obstacles can be
-shown or hidden without hunting through the other sections.
+Sub-panel headers use English keys translated via ``bpy.app.translations`` so
+both Chinese and English Blender UIs stay consistent. Summary stats and bound
+subsurf modifier lookups are cached inside ``core`` / ``chain`` so redrawing the
+3D View never triggers per-frame full-scene object scans.
 """
 from .core import *
 from .chain import _bound_subsurf_modifiers
@@ -27,20 +25,59 @@ class AYARBS_PT_panel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        # The sidebar is useful for inspecting settings and managing generated
-        # data in Object/Edit/Pose mode. Individual creation operators keep
-        # their own Pose-mode polls, so showing the panel does not make an
-        # invalid operation executable in another mode.
         obj = getattr(context, "object", None)
         return obj is not None and obj.type == "ARMATURE"
 
     def draw(self, context):
-        # All content lives in the sub-panels below.
-        self.layout.label(text=_ui_text(context, "展开下面的分区使用", "Open a section below"))
+        layout = self.layout
+        arm = context.object
+        chains, bodies, colliders, joints, physics_muted, has_baked_frames = (
+            _armature_stats_cached(arm, context.scene)
+        )
+        box = layout.box()
+        stats_text = _ui_text(
+            context,
+            f"链 {chains} · 代理 {bodies} · 关节 {joints} · 碰撞体 {colliders}",
+            f"Chains {chains} · Bodies {bodies} · Joints {joints} · Colliders {colliders}",
+        )
+        box.label(text=stats_text, icon="OUTLINER_OB_ARMATURE")
+        status_row = box.row(align=True)
+        if has_baked_frames:
+            status_row.label(
+                text=_ui_text(context, "状态：关键帧驱动", "Mode: Keyframe Driven"),
+                icon="KEYFRAME_HLT",
+            )
+        elif physics_muted:
+            status_row.label(
+                text=_ui_text(context, "状态：物理已静音", "Mode: Physics Muted"),
+                icon="PAUSE",
+            )
+        elif bodies > 0:
+            status_row.label(
+                text=_ui_text(context, "状态：物理运行中", "Mode: Physics Active"),
+                icon="PLAY",
+            )
+        else:
+            status_row.label(
+                text=_ui_text(context, "状态：尚未创建刚体链", "Mode: No Chains Yet"),
+                icon="INFO",
+            )
+        mute_row = status_row.row(align=True)
+        mute_row.enabled = bodies > 0 and not has_baked_frames
+        mute_row.operator(
+            "rbs.toggle_physics_mute",
+            text=_ui_text(
+                context,
+                "恢复物理" if physics_muted else "静音物理",
+                "Unmute" if physics_muted else "Mute",
+            ),
+            icon="PLAY" if physics_muted else "PAUSE",
+            depress=physics_muted,
+        )
 
 
 class AYARBS_PT_bake(bpy.types.Panel):
-    bl_label = "刚体缓存烘焙"
+    bl_label = "Rigid-Body Cache Bake"
     bl_idname = "AYARBS_PT_bake"
     bl_parent_id = "AYARBS_PT_panel"
     bl_order = 0
@@ -77,6 +114,7 @@ class AYARBS_PT_bake(bpy.types.Panel):
                 text=_ui_text(context, "缓存未烘焙", "Cache is not baked"),
                 icon="INFO",
             )
+
         bake_row = bake_box.row(align=True)
         bake_row.enabled = not is_baking
         bake_row.operator(
@@ -90,6 +128,7 @@ class AYARBS_PT_bake(bpy.types.Panel):
             text=_ui_text(context, "删除烘焙", "Delete Bake"),
             icon="TRASH",
         )
+
         estimate_button_row = bake_box.row(align=True)
         estimate_button_row.enabled = not is_baking
         estimate_button_row.operator(
@@ -101,6 +140,7 @@ class AYARBS_PT_bake(bpy.types.Panel):
             ),
             icon="TIME",
         )
+
         frame_row = bake_box.row(align=True)
         frame_row.prop(
             settings, "bake_frame_start",
@@ -110,6 +150,17 @@ class AYARBS_PT_bake(bpy.types.Panel):
             settings, "bake_frame_end",
             text=_ui_text(context, "结束帧", "End"),
         )
+        preroll_row = bake_box.row(align=True)
+        preroll_row.prop(
+            settings, "bake_preroll_frames",
+            text=_ui_text(context, "预热帧", "Preroll"),
+        )
+        preroll_row.operator(
+            "rbs.sync_scene_frame_range",
+            text=_ui_text(context, "同步时间轴", "Sync Timeline"),
+            icon="PREVIEW_RANGE",
+        )
+
         iteration_row = bake_box.row(align=True)
         iteration_row.prop(
             settings, "bake_substeps_per_frame",
@@ -119,35 +170,32 @@ class AYARBS_PT_bake(bpy.types.Panel):
             settings, "bake_solver_iterations",
             text=_ui_text(context, "求解器迭代", "Solver Iters"),
         )
-        # The prediction is measured by a short probe bake, so it is shown before
-        # the bake starts (the interface is frozen while a main-thread bake runs).
+
         if settings.bake_frame_seconds > 0.0:
+            fps = 1.0 / settings.bake_frame_seconds
+            fps_label = _ui_text(context, f"{fps:.1f}帧/秒", f"{fps:.1f} fps")
+            detail_text = f"{fps_label} · {settings.bake_estimate_text}" if settings.bake_estimate_text else fps_label
             estimate_row = bake_box.row(align=True)
             estimate_row.label(
-                text=_ui_text(context, "预估", "Est."),
+                text=_ui_text(context, f"预估：{detail_text}", f"Est: {detail_text}"),
                 icon="TIME",
             )
-            estimate_row.label(text=f"{1.0 / settings.bake_frame_seconds:.1f}帧/秒")
-            if settings.bake_estimate_text:
-                estimate_row.label(text=settings.bake_estimate_text)
             if cache is not None:
-                current_frames = int(cache.frame_end) - int(cache.frame_start) + 1
-                if settings.bake_estimate_frames != current_frames:
+                current_sig = _bake_estimate_signature(
+                    context.scene, cache.frame_start, cache.frame_end, world
+                )
+                if settings.bake_estimate_signature and settings.bake_estimate_signature != current_sig:
                     bake_box.label(
                         text=_ui_text(
                             context,
-                            "帧范围已改，请重新预估",
-                            "Range changed - re-estimate",
+                            "参数或范围已改，请重新预估",
+                            "Settings/range changed - re-estimate",
                         ),
                         icon="ERROR",
                     )
-        # Bake the simulation onto keyframes so the result can be exported as
-        # animation.  This one runs frame by frame from a timer, so the sidebar
-        # keeps updating and the whole thing can be stopped mid-way.
+
+        bake_box.separator()
         frames_running = bool(settings.frames_bake_running)
-        # Start/Delete share one row and are disabled while a job runs, but Stop
-        # must live in its own row: disabling a row also disables every button
-        # inside it, which made Stop unclickable exactly when it was needed.
         frames_row = bake_box.row(align=True)
         frames_row.enabled = not is_baking and not frames_running
         frames_row.operator(
@@ -160,9 +208,33 @@ class AYARBS_PT_bake(bpy.types.Panel):
             text=_ui_text(context, "删除关键帧", "Delete Keyframes"),
             icon="TRASH",
         )
+
+        combo_row = bake_box.row(align=True)
+        combo_row.enabled = not is_baking and not frames_running
+        combo_row.operator(
+            "rbs.bake_cache_and_frames",
+            text=_ui_text(context, "一键：缓存并转关键帧", "Bake Cache & Keyframes"),
+            icon="REC",
+        )
+
+        opt_toggle = bake_box.row()
+        opt_toggle.prop(
+            settings,
+            "show_frames_bake_options",
+            text=_ui_text(context, "关键帧烘焙选项", "Keyframe Bake Options"),
+            icon="TRIA_DOWN" if settings.show_frames_bake_options else "TRIA_RIGHT",
+            emboss=False,
+        )
+        if settings.show_frames_bake_options:
+            opt_col = bake_box.column(align=True)
+            opt_col.enabled = not frames_running
+            opt_col.prop(settings, "frames_bake_scope", text=_ui_text(context, "范围", "Scope"))
+            opt_col.prop(settings, "frames_bake_step", text=_ui_text(context, "采样步长", "Frame Step"))
+            opt_row = opt_col.row(align=True)
+            opt_row.prop(settings, "frames_bake_rotation_only", text=_ui_text(context, "仅旋转", "Rotation Only"), toggle=True)
+            opt_row.prop(settings, "frames_bake_new_action", text=_ui_text(context, "新动作", "New Action"), toggle=True)
+
         stop_row = bake_box.row(align=True)
-        # Only meaningful while a job is running; the operator's poll enforces the
-        # same rule, and stating it here keeps the button visibly greyed when idle.
         stop_row.enabled = frames_running
         stop_row.operator(
             "rbs.stop_frames_bake",
@@ -176,23 +248,27 @@ class AYARBS_PT_bake(bpy.types.Panel):
                 type="BAR",
                 text=settings.frames_bake_status,
             )
-        # Quick visibility toggles: keeping them beside the bake controls means
-        # the chain and the obstacles can be shown or hidden in one click.
+
         visibility_row = col.row(align=True)
         visibility_row.operator(
             "rbs.toggle_body_proxies",
-            text=_ui_text(context, "代理显示/隐藏", "Show/Hide Proxies"),
+            text=_ui_text(context, "代理显隐", "Proxies"),
             icon="HIDE_OFF" if settings.bodies_visible else "HIDE_ON",
         )
         visibility_row.operator(
             "rbs.toggle_colliders",
-            text=_ui_text(context, "碰撞体显示/隐藏", "Show/Hide Colliders"),
+            text=_ui_text(context, "碰撞体显隐", "Colliders"),
             icon="HIDE_OFF" if settings.colliders_visible else "HIDE_ON",
+        )
+        visibility_row.operator(
+            "rbs.reset_body_positions",
+            text=_ui_text(context, "重置位置", "Reset"),
+            icon="FILE_REFRESH",
         )
 
 
 class AYARBS_PT_chain(bpy.types.Panel):
-    bl_label = "骨骼链刚体"
+    bl_label = "Rigid-Body Bone Chain"
     bl_idname = "AYARBS_PT_chain"
     bl_parent_id = "AYARBS_PT_panel"
     bl_order = 1
@@ -204,19 +280,38 @@ class AYARBS_PT_chain(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.rbs_settings
         col = layout.column(align=True)
+
         preset_box = col.box()
         preset_box.label(text=_ui_text(context, "刚体链参数预设", "Rigid-Body Chain Presets"))
         preset_box.prop(settings, "chain_preset", text=_ui_text(context, "选择预设", "Preset"))
         preset_row = preset_box.row(align=True)
         preset_row.prop(settings, "chain_preset_name", text=_ui_text(context, "名称", "Name"))
-        preset_row.operator("rbs.add_chain_preset", text=_ui_text(context, "添加", "Add"), icon="ADD")
-        delete_row = preset_box.row(align=True)
-        delete_row.operator(
+        preset_row.operator("rbs.add_chain_preset", text=_ui_text(context, "保存", "Save"), icon="ADD")
+        manage_row = preset_box.row(align=True)
+        del_sub = manage_row.row(align=True)
+        del_sub.enabled = _selected_user_preset_index(settings) >= 0
+        del_sub.operator(
             "rbs.remove_chain_preset",
-            text=_ui_text(context, "删除预设", "Delete Preset"),
+            text=_ui_text(context, "删除预设", "Delete"),
             icon="TRASH",
         )
-        delete_row.enabled = _selected_user_preset_index(settings) >= 0
+        manage_row.operator(
+            "rbs.reset_chain_defaults",
+            text=_ui_text(context, "恢复默认", "Defaults"),
+            icon="LOOP_BACK",
+        )
+        io_row = preset_box.row(align=True)
+        io_row.operator(
+            "rbs.export_chain_presets",
+            text=_ui_text(context, "导出 JSON", "Export JSON"),
+            icon="EXPORT",
+        )
+        io_row.operator(
+            "rbs.import_chain_presets",
+            text=_ui_text(context, "导入 JSON", "Import JSON"),
+            icon="IMPORT",
+        )
+
         col.prop(settings, "chain_radius", text=_ui_text(context, "刚体半径", "Body Radius"))
         col.prop(settings, "body_length_scale", text=_ui_text(context, "刚体长度比例", "Body Length Scale"))
         col.prop(settings, "mass", text=_ui_text(context, "质量", "Mass"))
@@ -225,6 +320,61 @@ class AYARBS_PT_chain(bpy.types.Panel):
         col.prop(settings, "follow_strength", text=_ui_text(context, "根骨骼跟随强度", "Root Follow Strength"))
         col.prop(settings, "spring_stiffness", text=_ui_text(context, "链条弹簧刚度", "Chain Spring Stiffness"))
         col.prop(settings, "spring_damping", text=_ui_text(context, "链条弹簧阻尼", "Chain Spring Damping"))
+
+        # Maximum Rotation Angle (Anti-Explosion) Box
+        col.separator()
+        angle_box = col.box()
+        angle_hdr = angle_box.row(align=True)
+        angle_hdr.prop(
+            settings,
+            "show_angle_limit_settings",
+            text=_ui_text(context, "最大旋转角度（防炸开）", "Max Rotation Angle (Anti-Explode)"),
+            icon="TRIA_DOWN" if settings.show_angle_limit_settings else "TRIA_RIGHT",
+            emboss=False,
+        )
+        angle_hdr.prop(settings, "use_angle_limit", text="")
+        if settings.show_angle_limit_settings:
+            angle_col = angle_box.column(align=True)
+            angle_col.prop(
+                settings,
+                "angular_spring_scale",
+                text=_ui_text(context, "角度弹簧倍率", "Angular Spring Scale"),
+            )
+            lim_col = angle_col.column(align=True)
+            lim_col.enabled = bool(settings.use_angle_limit)
+            lim_col.prop(
+                settings,
+                "max_swing_angle",
+                text=_ui_text(context, "最大摆动角 (X/Z)", "Max Swing (X/Z)"),
+            )
+            lim_col.prop(
+                settings,
+                "max_twist_angle",
+                text=_ui_text(context, "最大扭转角 (Y ≤ 85°)", "Max Twist (Y ≤ 85°)"),
+            )
+            angle_col.prop(
+                settings,
+                "use_pose_angle_clamp",
+                text=_ui_text(context, "骨骼硬钳位兜底（防爆飞/防脱节）", "Hard Pose Clamp Fallback"),
+            )
+
+        # Root-to-Tip Taper Box
+        taper_box = col.box()
+        taper_hdr = taper_box.row()
+        taper_hdr.prop(
+            settings,
+            "show_taper_settings",
+            text=_ui_text(context, "根到梢参数渐变（末端倍率）", "Root-to-Tip Taper"),
+            icon="TRIA_DOWN" if settings.show_taper_settings else "TRIA_RIGHT",
+            emboss=False,
+        )
+        if settings.show_taper_settings:
+            taper_col = taper_box.column(align=True)
+            taper_col.prop(settings, "taper_radius_tip", text=_ui_text(context, "末端半径倍率", "Tip Radius"))
+            taper_col.prop(settings, "taper_mass_tip", text=_ui_text(context, "末端质量倍率", "Tip Mass"))
+            taper_col.prop(settings, "taper_stiffness_tip", text=_ui_text(context, "末端刚度倍率", "Tip Stiffness"))
+            taper_col.prop(settings, "taper_swing_tip", text=_ui_text(context, "末端摆动角倍率", "Tip Swing Angle"))
+
         col.separator()
         col.label(
             text=_ui_text(
@@ -233,11 +383,6 @@ class AYARBS_PT_chain(bpy.types.Panel):
                 "Collision Layers (proxies only; colliders cover all)",
             )
         )
-        # Blender's own rigid-body collision selector is a compact grid of small
-        # toggles; the same shape keeps twenty layers readable in a narrow sidebar
-        # instead of one full-width row of twenty buttons.  Each element of the
-        # array property is drawn on its own with ``index`` and numbered so the
-        # active layers can be read at a glance.
         layer_grid = col.grid_flow(
             row_major=True, columns=10, even_columns=True, even_rows=True, align=True
         )
@@ -259,16 +404,41 @@ class AYARBS_PT_chain(bpy.types.Panel):
         )
         layer_row.operator(
             "rbs.apply_collision_layers",
-            text=_ui_text(context, "应用到选中骨骼", "Apply to Selected"),
+            text=_ui_text(context, "应用碰撞层", "Apply Layers"),
             icon="CHECKMARK",
         )
+
+        col.separator()
+        tune_row = col.row(align=True)
+        tune_row.operator(
+            "rbs.pick_chain_settings",
+            text=_ui_text(context, "吸取选中链参数", "Pick Chain"),
+            icon="EYEDROPPER",
+        )
+        tune_row.operator(
+            "rbs.apply_chain_settings",
+            text=_ui_text(context, "应用参数到选中链", "Apply to Chain"),
+            icon="CHECKMARK",
+        )
+
         row = col.row(align=True)
-        row.operator("rbs.build_chain", text=_ui_text(context, "创建骨骼链刚体", "Create Rigid-Body Chain"), icon="PHYSICS")
+        row.operator(
+            "rbs.build_chain",
+            text=_ui_text(context, "创建骨骼链刚体", "Create Rigid-Body Chain"),
+            icon="PHYSICS",
+        )
         row.operator(
             "rbs.reset_body_positions",
-            text=_ui_text(context, "重置刚体位置", "Reset Body Positions"),
+            text=_ui_text(context, "重置刚体位置", "Reset Positions"),
             icon="FILE_REFRESH",
         )
+        del_sel_row = col.row(align=True)
+        del_sel_row.operator(
+            "rbs.remove_chain_selected",
+            text=_ui_text(context, "删除选中骨骼刚体", "Delete Selected Bone Chain"),
+            icon="TRASH",
+        )
+
         preview_modifiers = _bound_subsurf_modifiers(context.object)
         preview_row = col.row()
         preview_row.enabled = bool(preview_modifiers)
@@ -282,7 +452,7 @@ class AYARBS_PT_chain(bpy.types.Panel):
 
 
 class AYARBS_PT_damped_follow(bpy.types.Panel):
-    bl_label = "阻尼跟随"
+    bl_label = "Damped Follow"
     bl_idname = "AYARBS_PT_damped_follow"
     bl_parent_id = "AYARBS_PT_panel"
     bl_order = 2
@@ -304,7 +474,7 @@ class AYARBS_PT_damped_follow(bpy.types.Panel):
 
 
 class AYARBS_PT_ik(bpy.types.Panel):
-    bl_label = "IK骨骼链"
+    bl_label = "IK Bone Chain"
     bl_idname = "AYARBS_PT_ik"
     bl_parent_id = "AYARBS_PT_panel"
     bl_order = 3
@@ -335,7 +505,7 @@ class AYARBS_PT_ik(bpy.types.Panel):
 
 
 class AYARBS_PT_colliders(bpy.types.Panel):
-    bl_label = "骨骼碰撞体"
+    bl_label = "Bone Colliders"
     bl_idname = "AYARBS_PT_colliders"
     bl_parent_id = "AYARBS_PT_panel"
     bl_order = 4
@@ -363,7 +533,7 @@ class AYARBS_PT_colliders(bpy.types.Panel):
 
 
 class AYARBS_PT_rotation_transfer(bpy.types.Panel):
-    bl_label = "旋转传递"
+    bl_label = "Rotation Transfer"
     bl_idname = "AYARBS_PT_rotation_transfer"
     bl_parent_id = "AYARBS_PT_panel"
     bl_order = 5
@@ -380,7 +550,7 @@ class AYARBS_PT_rotation_transfer(bpy.types.Panel):
 
 
 class AYARBS_PT_remove_all(bpy.types.Panel):
-    bl_label = "删除所有"
+    bl_label = "Delete All"
     bl_idname = "AYARBS_PT_remove_all"
     bl_parent_id = "AYARBS_PT_panel"
     bl_order = 6

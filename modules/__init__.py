@@ -1,4 +1,4 @@
-"""Feature modules for Rigid Body Simulation v1.1.3."""
+"""Feature modules for Rigid Body Simulation v1.2.0."""
 
 from .core import *
 from .properties import *
