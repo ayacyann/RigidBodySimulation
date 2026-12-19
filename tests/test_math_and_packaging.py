@@ -72,6 +72,11 @@ class StaticInvariantTests(unittest.TestCase):
             "rbs.gpu_toggle_preview",
             "rbs.gpu_reset_state",
             "rbs.gpu_bake_to_frames",
+            "rbs.add_distance_limit",
+            "rbs.remove_distance_limit_selected",
+            "rbs.remove_distance_limit",
+            "rbs.remove_all_distance_limits",
+            "rbs.select_distance_limit_bones",
         ):
             self.assertIn(op, panel_src, f"Operator {op} missing from panel.py")
 
@@ -152,7 +157,7 @@ class PureMathHelperTests(unittest.TestCase):
     def test_build_release_generates_and_verifies_four_archives(self) -> None:
         manifest_text = (REPO_ROOT / "blender_manifest.toml").read_text(encoding="utf-8")
         expected_version, _ = build_release._manifest_values(manifest_text)
-        self.assertEqual(expected_version, "1.3.2")
+        self.assertEqual(expected_version, "2.0.0")
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
             archives = build_release.build(["4.2", "5.2"], out_dir, verify=True)
@@ -434,6 +439,661 @@ class UnityLiveLinkPureTests(unittest.TestCase):
                 sock.close()
         finally:
             srv.stop()
+
+
+class UnityMaterialsPureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("rbs_unity_materials_pure", MODULES_DIR / "unity_materials.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls.um = mod
+
+    def test_prefix_strip_and_socket_role_classification(self) -> None:
+        um = self.um
+        self.assertEqual(um.strip_material_prefix("MAT_眼睛.001"), "眼睛")
+        self.assertEqual(um.strip_material_prefix("M_Hair_Main"), "Hair_Main")
+        self.assertEqual(um.sanitize_filename("a/b:c*d?. "), "a_b_c_d_")
+        self.assertEqual(um.classify_socket_role("Base Color", "BSDF_PRINCIPLED"), "base_color")
+        self.assertEqual(um.classify_socket_role("基础色", "BSDF_PRINCIPLED"), "base_color")
+        self.assertEqual(um.classify_socket_role("Normal", "BSDF_PRINCIPLED"), "normal")
+        self.assertEqual(um.classify_socket_role("法向", "NORMAL_MAP"), "normal")
+        self.assertEqual(um.classify_socket_role("糙度", "BSDF_PRINCIPLED"), "roughness")
+        self.assertEqual(um.classify_socket_role("Emission Color", "BSDF_PRINCIPLED"), "emission")
+
+    def test_texture_dir_priority_and_name_matching(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        um = self.um
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_tex = root / "out" / "Textures"
+            blend_tex = root / "blend" / "Texture"
+            out_tex.mkdir(parents=True)
+            blend_tex.mkdir(parents=True)
+            # Curated out/Textures/腿部.png must win over older blend/Texture/腿部.png
+            curated_leg = out_tex / "腿部.png"
+            old_leg = blend_tex / "腿部.png"
+            jpg_hair = blend_tex / "头发.jpg"
+            png_hair = blend_tex / "头发.png"
+            albedo_cloth = blend_tex / "服装_albedo.png"
+            for f in (curated_leg, old_leg, jpg_hair, png_hair, albedo_cloth):
+                f.write_bytes(b"x")
+
+            dirs = um.build_texture_search_dirs(str(root / "out"), blend_dir=str(root / "blend"))
+            idx = um.index_texture_files(dirs)
+            self.assertEqual(Path(um.match_texture_for_name("腿部", idx, False)).resolve(), curated_leg.resolve())
+            self.assertEqual(Path(um.match_texture_for_name("MAT_头发.002", idx, True)).resolve(), png_hair.resolve())
+            self.assertEqual(Path(um.match_texture_for_name("服装", idx, False)).resolve(), albedo_cloth.resolve())
+
+    def test_manifest_entry_and_panel_operator(self) -> None:
+        um = self.um
+        e = um.make_material_manifest_entry("服装", "MAT_服装", 0, base_color_tex=r"Textures\服装.png", source="BAKED")
+        self.assertEqual(e["baseColorTexture"], "Textures/服装.png")
+        self.assertEqual(e["baseColorFactor"], [1.0, 1.0, 1.0, 1.0])
+        self.assertEqual(e["source"], "BAKED")
+        panel_src = (MODULES_DIR / "panel.py").read_text(encoding="utf-8")
+        self.assertIn('"rbs.convert_unity_materials"', panel_src)
+        self.assertIn('"unity_material_mode"', panel_src)
+
+
+class DistanceLimitPureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import importlib.util
+
+        spec_dl = importlib.util.spec_from_file_location("rbs_distance_limit_pure", MODULES_DIR / "distance_limit.py")
+        mod_dl = importlib.util.module_from_spec(spec_dl)
+        spec_dl.loader.exec_module(mod_dl)
+        cls.dl = mod_dl
+
+        spec_gs = importlib.util.spec_from_file_location("rbs_gpu_solver_pure", MODULES_DIR / "gpu_solver.py")
+        mod_gs = importlib.util.module_from_spec(spec_gs)
+        sys.modules["rbs_gpu_solver_pure"] = mod_gs
+        spec_gs.loader.exec_module(mod_gs)
+        cls.gs = mod_gs
+
+    def test_pure_helpers(self) -> None:
+        dl = self.dl
+        self.assertEqual(dl.canonical_bone_pair("Skirt_R", "Skirt_L"), ("Skirt_L", "Skirt_R"))
+        self.assertEqual(dl.distance_limit_id("Arm", "B", "A"), "Arm|A|B")
+        lo, hi = dl.compute_slider_x_limits(0.2, 0.24)
+        self.assertAlmostEqual(lo, -0.44, places=6)
+        self.assertAlmostEqual(hi, 0.04, places=6)
+        lo_m, hi_m = dl.compute_slider_x_limits(0.2, 0.24, min_distance=0.10)
+        self.assertAlmostEqual(lo_m, -0.10, places=6)
+        self.assertAlmostEqual(hi_m, 0.04, places=6)
+        lo_r, hi_r = dl.compute_slider_x_limits(0.2, 0.20, min_distance=0.20)
+        self.assertAlmostEqual(lo_r, 0.0, places=6)
+        self.assertAlmostEqual(hi_r, 0.0, places=6)
+        lo_c, hi_c = dl.compute_slider_x_limits(0.2, 0.20, min_distance=0.35)
+        self.assertAlmostEqual(lo_c, 0.0, places=6)
+        self.assertAlmostEqual(hi_c, 0.0, places=6)
+        self.assertGreaterEqual(dl.compute_link_mass(0.5, 0.5), 0.02)
+        self.assertLessEqual(dl.compute_link_mass(10.0, 10.0), 0.20)
+
+    def test_numpy_xpbd_min_distance_limit_and_collapsed_separation(self) -> None:
+        gs = self.gs
+        payload = {
+            "worldSettings": {"gravity": [0.0, 0.0, 0.0]},
+            "bodies": [
+                {
+                    "id": 0, "chainIndex": 0, "motionType": "DYNAMIC", "mass": 0.5,
+                    "shape": {"type": "SPHERE", "halfExtents": [0.01, 0.01, 0.01], "radius": 0.01, "margin": 0.0},
+                    "initialPosWorld": [-0.03, 0.0, 1.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
+                    "linearDamping": 0.0, "angularDamping": 0.0,
+                    "collisionLayerMask": 0, "collisionCollideMask": 0,
+                },
+                {
+                    "id": 1, "chainIndex": 1, "motionType": "DYNAMIC", "mass": 0.5,
+                    "shape": {"type": "SPHERE", "halfExtents": [0.01, 0.01, 0.01], "radius": 0.01, "margin": 0.0},
+                    "initialPosWorld": [0.03, 0.0, 1.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
+                    "linearDamping": 0.0, "angularDamping": 0.0,
+                    "collisionLayerMask": 0, "collisionCollideMask": 0,
+                },
+            ],
+            "colliders": [],
+            "joints": [],
+            "auxiliaryConstraints": {
+                "distanceLimits": [
+                    {
+                        "id": 0, "bodyAId": 0, "bodyBId": 1,
+                        "localAnchorA": [0.0, 0.0, 0.0], "localAnchorB": [0.0, 0.0, 0.0],
+                        "initialDistance": 0.20, "multiplier": 1.20, "minMultiplier": 0.50,
+                        "maxDistance": 0.24, "minDistance": 0.10, "compliance": 0.0,
+                    }
+                ]
+            },
+        }
+        prob = gs.build_problem_from_rbsb(payload)
+        solver = gs.NumpyXpbdSolver(prob)
+        solver.step(1.0 / 60.0, substeps=10, joint_damping=False)
+        pos, _ = solver.read_poses()
+        dist = float(math.dist(pos[0], pos[1]))
+        self.assertGreaterEqual(dist, 0.10 * 0.98)
+        self.assertLessEqual(dist, 0.24 * 1.02)
+
+        # Collapsed initial distance (0.0m) must still push apart cleanly along fallback axis
+        payload["bodies"][0]["initialPosWorld"] = [0.0, 0.0, 1.0]
+        payload["bodies"][1]["initialPosWorld"] = [0.0, 0.0, 1.0]
+        prob_zero = gs.build_problem_from_rbsb(payload)
+        solver_zero = gs.NumpyXpbdSolver(prob_zero)
+        solver_zero.step(1.0 / 60.0, substeps=10, joint_damping=False)
+        pos_z, _ = solver_zero.read_poses()
+        self.assertGreaterEqual(float(math.dist(pos_z[0], pos_z[1])), 0.10 * 0.98)
+
+        # Slack zone [0.10, 0.24] must impart zero impulse
+        payload["bodies"][0]["initialPosWorld"] = [-0.08, 0.0, 1.0]
+        payload["bodies"][1]["initialPosWorld"] = [0.08, 0.0, 1.0]
+        prob_slack = gs.build_problem_from_rbsb(payload)
+        solver_slack = gs.NumpyXpbdSolver(prob_slack)
+        solver_slack.step(1.0 / 60.0, substeps=10, joint_damping=False)
+        pos_s, _ = solver_slack.read_poses()
+        self.assertAlmostEqual(float(math.dist(pos_s[0], pos_s[1])), 0.16, places=5)
+
+    def test_chain_number_and_order_matching(self) -> None:
+        dl = self.dl
+        # 1. Trailing numbers
+        self.assertEqual(dl.extract_chain_segment_numbers(["Skirt_L_1", "Skirt_L_2", "Skirt_L_3"]), [1, 2, 3])
+        # 2. MMD row_col naming (row varies along chain, col is constant per strand!)
+        self.assertEqual(dl.extract_chain_segment_numbers(["Skirt_1_0", "Skirt_2_0", "Skirt_3_0"]), [1, 2, 3])
+        pairs_mmd, _ = dl.match_chain_bone_pairs(
+            ["Skirt_1_0", "Skirt_2_0", "Skirt_3_0"],
+            ["Skirt_1_1", "Skirt_2_1", "Skirt_3_1"],
+            mode="CHAIN_NUMBER",
+        )
+        self.assertEqual(pairs_mmd, [("Skirt_1_0", "Skirt_1_1"), ("Skirt_2_0", "Skirt_2_1"), ("Skirt_3_0", "Skirt_3_1")])
+        # 3. Blender .001/.002 suffixes with unsuffixed base bone
+        self.assertEqual(dl.extract_chain_segment_numbers(["Skirt_L", "Skirt_L.001", "Skirt_L.002"]), [0, 1, 2])
+        self.assertEqual(dl.extract_chain_segment_numbers(["Skirt_01", "Skirt_01.001", "Skirt_01.002"]), [0, 1, 2])
+        pairs_dot, _ = dl.match_chain_bone_pairs(
+            ["Skirt_01", "Skirt_01.001", "Skirt_01.002"],
+            ["Skirt_02", "Skirt_02.001", "Skirt_02.002"],
+            mode="CHAIN_NUMBER",
+        )
+        self.assertEqual(
+            pairs_dot,
+            [("Skirt_01", "Skirt_02"), ("Skirt_01.001", "Skirt_02.001"), ("Skirt_01.002", "Skirt_02.002")],
+        )
+        # 4. Offset numbering: CHAIN_NUMBER matches by number, CHAIN_ORDER matches by ordinal
+        pairs_num, _ = dl.match_chain_bone_pairs(
+            ["OffA_2", "OffA_3", "OffA_4"],
+            ["OffB_1", "OffB_2", "OffB_3", "OffB_4"],
+            mode="CHAIN_NUMBER",
+        )
+        self.assertEqual(pairs_num, [("OffA_2", "OffB_2"), ("OffA_3", "OffB_3"), ("OffA_4", "OffB_4")])
+        pairs_ord, _ = dl.match_chain_bone_pairs(
+            ["OffA_2", "OffA_3"],
+            ["OffB_1", "OffB_2", "OffB_3"],
+            mode="CHAIN_ORDER",
+        )
+        self.assertEqual(pairs_ord, [("OffA_2", "OffB_1"), ("OffA_3", "OffB_2")])
+        # 5. Single-bone chain disambiguated by root_name
+        self.assertEqual(dl.extract_chain_segment_numbers(["Hair_1_2"], root_name="Hair_0_2"), [1])
+        # 6. Unnumbered bones return None in CHAIN_NUMBER mode
+        self.assertEqual(dl.extract_chain_segment_numbers(["LeftA", "LeftB"]), [None, None])
+        # 7. Root numeric sorting (1, 2, 10) and close loop
+        entries = [
+            {"chain_id": "c10", "root_name": "Skirt_10", "start_bone": "Skirt_10", "bones": ["Skirt_10_1"]},
+            {"chain_id": "c2", "root_name": "Skirt_2", "start_bone": "Skirt_2", "bones": ["Skirt_2_1"]},
+            {"chain_id": "c1", "root_name": "Skirt_1", "start_bone": "Skirt_1", "bones": ["Skirt_1_1"]},
+        ]
+        ordered = dl.sort_chains_by_root_number(entries)
+        self.assertEqual([e["chain_id"] for e in ordered], ["c1", "c2", "c10"])
+        self.assertTrue(dl.has_distinct_root_numbers(entries))
+        self.assertFalse(dl.has_distinct_root_numbers([
+            {"root_name": "PH_Skirt_BackCenter_01"},
+            {"root_name": "PH_Skirt_FrontCenter_01"},
+            {"root_name": "PH_Skirt_FrontLeft_01.L"},
+            {"root_name": "PH_Skirt_FrontLeft_01.R"},
+            {"root_name": "PH_Skirt_Side_01.L"},
+            {"root_name": "PH_Skirt_Side_01.R"},
+        ]))
+        self.assertFalse(dl.has_distinct_root_numbers([
+            {"root_name": "Skirt_01.L"},
+            {"root_name": "Skirt_01.R"},
+            {"root_name": "Skirt_02.L"},
+            {"root_name": "Skirt_02.R"},
+        ]))
+        self.assertFalse(dl.has_distinct_root_numbers([
+            {"root_name": "Skirt_Front"},
+            {"root_name": "Skirt_Back"},
+            {"root_name": "Skirt_Left"},
+        ]))
+        loop_pairs = dl.build_chain_pair_sequence(ordered, close_loop=True)
+        self.assertEqual(
+            [(a["chain_id"], b["chain_id"]) for a, b in loop_pairs],
+            [("c1", "c2"), ("c2", "c10"), ("c10", "c1")],
+        )
+
+    def test_nearest_chain_pairs_geometry(self) -> None:
+        dl = self.dl
+
+        def _edges(pairs):
+            return {tuple(sorted((a["id"], b["id"]))) for a, b in pairs}
+
+        # 1. 8-root circle (scrambled order, non-numeric names) -> exact 8-edge closed ring
+        names8 = ["F", "FL", "L", "BL", "B", "BR", "R", "FR"]
+        circle = [
+            {"id": names8[i], "pos": (0.2 * math.cos(i * math.pi / 4), 0.2 * math.sin(i * math.pi / 4), 1.0)}
+            for i in range(8)
+        ]
+        circle_scrambled = [circle[i] for i in (5, 0, 7, 2, 4, 1, 6, 3)]
+        expected_ring = {tuple(sorted((names8[i], names8[(i + 1) % 8]))) for i in range(8)}
+        self.assertEqual(_edges(dl.build_nearest_chain_pairs(circle_scrambled, neighbor_count=2)), expected_ring)
+
+        # 2. 8-root 1.8:1 ellipse -> exact 8-edge closed ring
+        ellipse = [
+            {"id": names8[i], "pos": (0.36 * math.cos(i * math.pi / 4), 0.20 * math.sin(i * math.pi / 4), 1.0)}
+            for i in range(8)
+        ]
+        self.assertEqual(_edges(dl.build_nearest_chain_pairs(ellipse, neighbor_count=2)), expected_ring)
+
+        # 3. 5-root open line -> exact 4 edges (no skip-edge A-C or C-E)
+        line = [{"id": c, "pos": (i * 0.1, 0.0, 1.0)} for i, c in enumerate("ABCDE")]
+        self.assertEqual(
+            _edges(dl.build_nearest_chain_pairs(line, neighbor_count=2)),
+            {("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")},
+        )
+
+        # 4. 6-root 180-deg semicircle & 210-deg horseshoe -> exact 5 edges (no across-face jump)
+        for span_deg in (180.0, 210.0):
+            arc = [
+                {
+                    "id": f"H{i}",
+                    "pos": (
+                        0.15 * math.cos(math.radians(span_deg * i / 5.0)),
+                        0.15 * math.sin(math.radians(span_deg * i / 5.0)),
+                        1.0,
+                    ),
+                }
+                for i in range(6)
+            ]
+            self.assertEqual(
+                _edges(dl.build_nearest_chain_pairs(arc, neighbor_count=2)),
+                {(f"H{i}", f"H{i + 1}") for i in range(5)},
+            )
+
+        # 5. Dual twin-tails (left 3 + right 3 separated by 0.6m) -> zero cross-head bridge
+        twins = [
+            {"id": "L0", "pos": (-0.30, 0.0, 1.0)},
+            {"id": "L1", "pos": (-0.35, 0.05, 1.0)},
+            {"id": "L2", "pos": (-0.40, 0.0, 1.0)},
+            {"id": "R0", "pos": (0.30, 0.0, 1.0)},
+            {"id": "R1", "pos": (0.35, 0.05, 1.0)},
+            {"id": "R2", "pos": (0.40, 0.0, 1.0)},
+        ]
+        twin_edges = _edges(dl.build_nearest_chain_pairs(twins, neighbor_count=2))
+        self.assertFalse(any(a[0] != b[0] for a, b in twin_edges), f"Unexpected cross-head edge: {twin_edges}")
+
+        # 6. 2x4 grid (k=4) -> clean orthogonal grid, zero diagonal criss-crosses
+        grid = [
+            {"id": f"G_{r}_{c}", "pos": (c * 0.12, r * 0.12, 1.0)}
+            for r in range(2)
+            for c in range(4)
+        ]
+        g_edges = _edges(dl.build_nearest_chain_pairs(grid, neighbor_count=4))
+        for a, b in g_edges:
+            ar, ac = map(int, a.split("_")[1:])
+            br, bc = map(int, b.split("_")[1:])
+            self.assertEqual(abs(ar - br) + abs(ac - bc), 1, f"Diagonal edge found: {a}-{b}")
+        self.assertEqual(len(g_edges), 10)
+
+    def test_numpy_xpbd_distance_limit_multipliers(self) -> None:
+        import numpy as np
+
+        gs = self.gs
+        for mult in (1.0, 1.2, 0.8):
+            d0 = 0.20
+            dmax = d0 * mult
+            payload = {
+                "worldSettings": {"gravity": [0.0, 0.0, -9.81]},
+                "bodies": [
+                    {
+                        "id": 0, "motionType": "KINEMATIC", "mass": 0.0,
+                        "shape": {"type": "SPHERE", "radius": 0.02, "margin": 0.0},
+                        "initialPosWorld": [0.0, 0.0, 2.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
+                        "linearDamping": 0.0, "angularDamping": 0.0,
+                        "collisionLayerMask": 0, "collisionCollideMask": 0,
+                    },
+                    {
+                        "id": 1, "motionType": "DYNAMIC", "mass": 0.5,
+                        "shape": {"type": "SPHERE", "radius": 0.02, "margin": 0.0},
+                        "initialPosWorld": [d0, 0.0, 2.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
+                        "linearDamping": 0.1, "angularDamping": 0.1,
+                        "collisionLayerMask": 0, "collisionCollideMask": 0,
+                    },
+                ],
+                "colliders": [],
+                "joints": [],
+                "auxiliaryConstraints": {
+                    "distanceLimits": [{
+                        "id": 0, "bodyAId": 0, "bodyBId": 1,
+                        "localAnchorA": [0.0, 0.0, 0.0], "localAnchorB": [0.0, 0.0, 0.0],
+                        "initialDistance": d0, "multiplier": mult, "maxDistance": dmax, "compliance": 0.0,
+                    }],
+                },
+            }
+            prob = gs.build_problem_from_rbsb(payload)
+            self.assertEqual(prob.joint_count, 1)
+            solver = gs.NumpyXpbdSolver(prob)
+            max_seen = 0.0
+            for step_i in range(45):
+                solver.step(1.0 / 60.0, substeps=10, constraint_iters=1, joint_damping=False)
+                pos, _ = solver.read_poses()
+                dist = float(np.linalg.norm(pos[1] - pos[0]))
+                if mult >= 1.0 or step_i >= 2:
+                    max_seen = max(max_seen, dist)
+            self.assertLessEqual(max_seen, dmax * 1.015, f"mult={mult} exceeded: {max_seen:.4f} > {dmax:.4f}")
+
+    def test_numpy_xpbd_four_body_ring_keeps_slack_free(self) -> None:
+        import numpy as np
+
+        gs = self.gs
+        pts = [[0.0, 0.0, 2.0], [0.2, 0.0, 2.0], [0.2, 0.2, 2.0], [0.0, 0.2, 2.0]]
+        bodies = []
+        for i, p in enumerate(pts):
+            bodies.append({
+                "id": i, "motionType": "KINEMATIC" if i == 0 else "DYNAMIC",
+                "mass": 0.0 if i == 0 else 0.5,
+                "shape": {"type": "SPHERE", "radius": 0.02, "margin": 0.0},
+                "initialPosWorld": p, "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
+                "linearDamping": 0.2, "angularDamping": 0.2,
+                "collisionLayerMask": 0, "collisionCollideMask": 0,
+            })
+        dls = [
+            {
+                "id": i, "bodyAId": i, "bodyBId": (i + 1) % 4,
+                "localAnchorA": [0.0, 0.0, 0.0], "localAnchorB": [0.0, 0.0, 0.0],
+                "initialDistance": 0.2, "multiplier": 1.25, "maxDistance": 0.25, "compliance": 0.0,
+            }
+            for i in range(4)
+        ]
+        prob = gs.build_problem_from_rbsb({
+            "worldSettings": {"gravity": [0.0, 0.0, -9.81]},
+            "bodies": bodies, "colliders": [], "joints": [],
+            "auxiliaryConstraints": {"distanceLimits": dls},
+        })
+        solver = gs.NumpyXpbdSolver(prob)
+        for _ in range(30):
+            solver.step(1.0 / 60.0, substeps=10, constraint_iters=1, joint_damping=False)
+        pos, _ = solver.read_poses()
+        for i in range(4):
+            dist = float(np.linalg.norm(pos[i] - pos[(i + 1) % 4]))
+            self.assertLessEqual(dist, 0.25 * 1.02)
+        # Bodies should have fallen freely under gravity until taut (z < 1.9).
+        self.assertLess(float(pos[2, 2]), 1.9)
+
+    def test_layered_skirt_nearest_matching_and_guards(self) -> None:
+        dl = self.dl
+
+        def _edges(pairs):
+            return {tuple(sorted((a["id"], b["id"]))) for a, b in pairs}
+
+        # 1. Staggered 2-layer 24-chain skirt (12 outer + 12 inner) with allow_layered=True, K=4
+        chains_2layer = []
+        for i in range(12):
+            a_out = math.radians(i * 30.0)
+            a_in = math.radians(i * 30.0 + 15.0)
+            chains_2layer.append({"id": f"Out_{i:02d}", "pos": (0.14 * math.cos(a_out), 0.14 * math.sin(a_out), 0.9)})
+            chains_2layer.append({"id": f"In_{i:02d}", "pos": (0.12 * math.cos(a_in), 0.12 * math.sin(a_in), 0.9)})
+        ps = dl.build_nearest_chain_pairs(chains_2layer, neighbor_count=4, allow_layered=True)
+        out_out = sum(1 for a, b in ps if a["id"].startswith("Out_") and b["id"].startswith("Out_"))
+        in_in = sum(1 for a, b in ps if a["id"].startswith("In_") and b["id"].startswith("In_"))
+        cross = sum(1 for a, b in ps if a["id"][:2] != b["id"][:2])
+        self.assertEqual(out_out, 12)
+        self.assertEqual(in_in, 12)
+        self.assertEqual(cross, 24)
+
+        # 2. Collinear line still blocks A-C skip-edges even when allow_layered=True
+        line = [{"id": c, "pos": (i * 0.1, 0.0, 1.0)} for i, c in enumerate("ABCDE")]
+        self.assertEqual(
+            _edges(dl.build_nearest_chain_pairs(line, neighbor_count=4, allow_layered=True)),
+            {("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")},
+        )
+
+        # 3. Dual twin-tails still block cross-head bridges even when allow_layered=True
+        twins = [
+            {"id": "L0", "pos": (-0.30, 0.0, 1.0)},
+            {"id": "L1", "pos": (-0.35, 0.05, 1.0)},
+            {"id": "L2", "pos": (-0.40, 0.0, 1.0)},
+            {"id": "R0", "pos": (0.30, 0.0, 1.0)},
+            {"id": "R1", "pos": (0.35, 0.05, 1.0)},
+            {"id": "R2", "pos": (0.40, 0.0, 1.0)},
+        ]
+        twin_edges = _edges(dl.build_nearest_chain_pairs(twins, neighbor_count=4, allow_layered=True))
+        self.assertFalse(any(a[0] != b[0] for a, b in twin_edges), f"Unexpected cross-head edge: {twin_edges}")
+
+    def test_numpy_xpbd_dual_anchor_tail_and_post_contact(self) -> None:
+        import numpy as np
+
+        gs = self.gs
+        # Two vertical bone bodies side-by-side along X (spaced 0.08m), pushed by a moving sphere collider on body 0.
+        payload = {
+            "worldSettings": {"gravity": [0.0, 0.0, -9.81]},
+            "bodies": [
+                {
+                    "id": 0, "motionType": "DYNAMIC", "mass": 0.5,
+                    "shape": {"type": "BOX", "halfExtents": [0.015, 0.05, 0.015], "radius": 0.015, "margin": 0.0},
+                    "initialPosWorld": [0.0, 0.0, 1.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
+                    "linearDamping": 0.2, "angularDamping": 0.2,
+                    "collisionLayerMask": 1, "collisionCollideMask": 1,
+                },
+                {
+                    "id": 1, "motionType": "DYNAMIC", "mass": 0.5,
+                    "shape": {"type": "BOX", "halfExtents": [0.015, 0.05, 0.015], "radius": 0.015, "margin": 0.0},
+                    "initialPosWorld": [0.08, 0.0, 1.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
+                    "linearDamping": 0.2, "angularDamping": 0.2,
+                    "collisionLayerMask": 1, "collisionCollideMask": 1,
+                },
+            ],
+            "colliders": [
+                {
+                    "id": 0, "boneIndex": -1, "followMode": "WORLD_STATIC",
+                    "shape": {"type": "SPHERE", "radius": 0.04, "margin": 0.0},
+                    "friction": 0.2, "restitution": 0.0, "collisionLayerMask": 1,
+                    "initialPosWorld": [-0.045, 0.0, 1.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
+                },
+            ],
+            "joints": [],
+            "auxiliaryConstraints": {
+                "distanceLimits": [{
+                    "id": 0, "bodyAId": 0, "bodyBId": 1,
+                    "localAnchorA": [0.0, 0.0, 0.0], "localAnchorB": [0.0, 0.0, 0.0],
+                    "initialDistance": 0.08, "multiplier": 1.2, "maxDistance": 0.096, "compliance": 0.0,
+                    "tailAnchorA": [0.0, 0.05, 0.0], "tailAnchorB": [0.0, 0.05, 0.0],
+                    "tailInitialDistance": 0.08, "tailMaxDistance": 0.096,
+                }],
+            },
+        }
+        prob = gs.build_problem_from_rbsb(payload)
+        self.assertEqual(prob.joint_count, 2)
+        self.assertEqual(prob.dist_batch_start, 0)
+        self.assertEqual(len(prob.joint_batches), 2)
+        solver = gs.NumpyXpbdSolver(prob)
+        cols = prob.colliders.reshape((1, 6, 4)).copy()
+        for step_i in range(20):
+            # Sweep sphere collider left (-X) pulling away from body 1 to test post-contact pull-along.
+            cols[0, 0, :3] = cols[0, 2, :3]
+            cols[0, 2, 0] = -0.045 - 0.008 * (step_i + 1)
+            solver.update_kinematics(prob.kin_target, cols.reshape((-1, 4)))
+            solver.step(1.0 / 60.0, substeps=10, constraint_iters=1, joint_damping=False)
+        pos, rot = solver.read_poses()
+        tail_a = pos[0] + gs._q_rot(rot[0], np.array([0.0, 0.05, 0.0], dtype=np.float32))
+        tail_b = pos[1] + gs._q_rot(rot[1], np.array([0.0, 0.05, 0.0], dtype=np.float32))
+        self.assertLessEqual(float(np.linalg.norm(pos[1] - pos[0])), 0.096 * 1.03)
+        self.assertLessEqual(float(np.linalg.norm(tail_b - tail_a)), 0.096 * 1.03)
+
+    def test_numpy_xpbd_body_body_collision_and_filters(self) -> None:
+        import numpy as np
+
+        gs = self.gs
+
+        def _make_pair_payload(layer_a, layer_b, chain_a=0, chain_b=1, add_dist_limit=False):
+            bit_a = 1 << (layer_a - 1)
+            bit_b = 1 << (layer_b - 1)
+            dls = (
+                [{
+                    "id": 0, "bodyAId": 0, "bodyBId": 1,
+                    "localAnchorA": [0.0, 0.0, 0.0], "localAnchorB": [0.0, 0.0, 0.0],
+                    "initialDistance": 0.03, "multiplier": 2.0, "maxDistance": 0.06, "compliance": 0.0,
+                }]
+                if add_dist_limit else []
+            )
+            return {
+                "worldSettings": {"gravity": [0.0, 0.0, 0.0]},
+                "bodies": [
+                    {
+                        "id": 0, "chainIndex": chain_a, "motionType": "DYNAMIC", "mass": 0.5,
+                        "shape": {"type": "BOX", "halfExtents": [0.02, 0.06, 0.02], "radius": 0.02, "margin": 0.0},
+                        "initialPosWorld": [0.0, 0.0, 1.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
+                        "linearDamping": 0.0, "angularDamping": 0.0,
+                        "collisionLayerMask": bit_a, "collisionCollideMask": bit_a,
+                    },
+                    {
+                        "id": 1, "chainIndex": chain_b, "motionType": "DYNAMIC", "mass": 0.5,
+                        "shape": {"type": "BOX", "halfExtents": [0.02, 0.06, 0.02], "radius": 0.02, "margin": 0.0},
+                        "initialPosWorld": [0.03, 0.0, 1.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
+                        "linearDamping": 0.0, "angularDamping": 0.0,
+                        "collisionLayerMask": bit_b, "collisionCollideMask": bit_b,
+                    },
+                ],
+                "colliders": [],
+                "joints": [],
+                "auxiliaryConstraints": {"distanceLimits": dls},
+            }
+
+        # 1. Shared layer 20, distinct chains -> must separate toward >= 0.04m with symmetric momentum
+        p_hit = gs.build_problem_from_rbsb(_make_pair_payload(20, 20, 0, 1))
+        self.assertTrue(p_hit.has_body_collisions)
+        s_hit = gs.NumpyXpbdSolver(p_hit)
+        for _ in range(6):
+            s_hit.step(1.0 / 60.0, substeps=10, joint_damping=False)
+        pos_h, _ = s_hit.read_poses()
+        self.assertGreater(float(pos_h[1, 0] - pos_h[0, 0]), 0.038)
+        self.assertAlmostEqual(float(pos_h[0, 0] + pos_h[1, 0]), 0.03, places=4)
+
+        # 2. Disjoint layers (19 vs 20) -> zero collision, stay at 0.03m
+        p_miss = gs.build_problem_from_rbsb(_make_pair_payload(19, 20, 0, 1))
+        self.assertFalse(p_miss.has_body_collisions)
+        s_miss = gs.NumpyXpbdSolver(p_miss)
+        s_miss.step(1.0 / 60.0, substeps=10, joint_damping=False)
+        pos_m, _ = s_miss.read_poses()
+        self.assertAlmostEqual(float(pos_m[1, 0] - pos_m[0, 0]), 0.03, places=5)
+
+        # 3. Same chain -> ignored
+        p_same = gs.build_problem_from_rbsb(_make_pair_payload(20, 20, 0, 0))
+        self.assertFalse(p_same.has_body_collisions)
+
+        # 4. Linked by distance limit -> ignored
+        p_dist = gs.build_problem_from_rbsb(_make_pair_payload(20, 20, 0, 1, add_dist_limit=True))
+        self.assertFalse(p_dist.has_body_collisions)
+
+
+class SelectionSyncPureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("rbs_selection_sync_pure", MODULES_DIR / "selection_sync.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls.ss = mod
+
+    def test_values_equal_tolerates_float32_noise(self) -> None:
+        ss = self.ss
+        self.assertTrue(ss.values_equal(0.015, 0.014999999664723873))
+        self.assertTrue(ss.values_equal(0.8, 0.800000011920929))
+        self.assertFalse(ss.values_equal(0.015, 0.02))
+        self.assertTrue(ss.values_equal(True, True))
+        self.assertFalse(ss.values_equal(True, False))
+        self.assertFalse(ss.values_equal(True, 1.0))
+
+    def test_aggregate_records_and_collision_layers(self) -> None:
+        ss = self.ss
+        rec_a = {"mass": 0.5, "chain_radius": 0.015, "use_angle_limit": True}
+        rec_b = {"mass": 0.5, "chain_radius": 0.0149999997, "use_angle_limit": True}
+        rec_c = {"mass": 1.5, "chain_radius": 0.02, "use_angle_limit": False}
+
+        resolved_same, mixed_same = ss.aggregate_records([rec_a, rec_b], ("mass", "chain_radius", "use_angle_limit"))
+        self.assertEqual(mixed_same, set())
+        self.assertAlmostEqual(resolved_same["chain_radius"], 0.015, places=6)
+
+        resolved_mix, mixed_mix = ss.aggregate_records([rec_a, rec_c], ("mass", "chain_radius", "use_angle_limit"))
+        self.assertEqual(mixed_mix, {"mass", "chain_radius", "use_angle_limit"})
+        # Active (first) record supplies concrete value on unlock
+        self.assertAlmostEqual(resolved_mix["mass"], 0.5, places=6)
+
+        l1 = [i == 19 for i in range(20)]
+        l2 = [i in (18, 19) for i in range(20)]
+        disp, mixed_bits = ss.aggregate_collision_layers([l1, l2], 20)
+        self.assertTrue(disp[19])
+        self.assertFalse(disp[18])
+        self.assertEqual(mixed_bits, {18})
+
+    def test_static_invariants_for_selection_sync(self) -> None:
+        props_src = (MODULES_DIR / "properties.py").read_text(encoding="utf-8")
+        panel_src = (MODULES_DIR / "panel.py").read_text(encoding="utf-8")
+        reg_src = (MODULES_DIR / "registration.py").read_text(encoding="utf-8")
+        core_src = (MODULES_DIR / "core.py").read_text(encoding="utf-8")
+
+        idx = props_src.index("ui_collider_shape_mixed:")
+        self.assertIn("SKIP_SAVE", props_src[idx : idx + 260])
+        self.assertIn("AYARBS_OT_resolve_mixed_param", reg_src)
+        self.assertIn('"rbs.resolve_mixed_param"', panel_src)
+        # DEFAULT stays at index 0 ahead of CURRENT_SELECTION
+        self.assertIn('"CURRENT_SELECTION"', core_src)
+        self.assertLess(core_src.index('"DEFAULT": {'), core_src.index('"CURRENT_SELECTION"'))
+        # angular_spring_scale allows 0.000 with 3 decimals & hot-reload is wired in chain.py
+        idx_ang = props_src.index("angular_spring_scale: FloatProperty(name=")
+        ang_snippet = props_src[idx_ang : idx_ang + 200]
+        self.assertIn("min=0.0,", ang_snippet)
+        self.assertIn("precision=3", ang_snippet)
+        chain_src = (MODULES_DIR / "chain.py").read_text(encoding="utf-8")
+        self.assertIn("hot_reload_active_gpu_params", chain_src)
+        # All 24 chain-panel fields and 10 built-in presets exist
+        for field in (
+            "chain_collision_layers",
+            "distance_limit_match_mode",
+            "distance_limit_multiplier",
+            "distance_limit_min_multiplier",
+            "distance_limit_neighbor_count",
+            "distance_limit_close_loop",
+            "distance_limit_tail_guard",
+            "distance_limit_layered_mesh",
+        ):
+            self.assertIn(f'"{field}"', core_src)
+        self.assertIn("distance_limit_min_multiplier:", props_src.split("class AYARBS_Settings")[0])
+        for key in (
+            "DEFAULT", "HAIR", "HAIR_SHORT", "SKIRT", "SKIRT_LAYERED",
+            "RIBBON", "CAPE_SLEEVE", "TAIL_EAR", "ACCESSORY", "SOFT_ELASTIC",
+        ):
+            self.assertIn(f'"{key}": _make_preset_entry(', core_src)
+        self.assertIn("chain_collision_layers:", props_src.split("class AYARBS_Settings")[0])
+        self.assertIn("AYARBS_OT_apply_mesh_modifiers", reg_src)
+        self.assertIn('"rbs.apply_mesh_modifiers"', panel_src)
+        self.assertIn("from .chain import _bound_subsurf_modifiers, _has_bound_applicable_modifiers", panel_src)
+        gpu_src = (MODULES_DIR / "gpu_solver.py").read_text(encoding="utf-8")
+        self.assertIn("def _mute_static_driven_fcurves(", gpu_src)
+        self.assertIn("def _restore_muted_fcurves(", gpu_src)
+        # Every built-in preset must keep root follow_strength >= 0.40 and 0 <= dl_min_mult <= dl_mult
+        import re as _re
+        preset_block = core_src.split("_BUILTIN_CHAIN_PRESETS = {")[1].split("\n}")[0]
+        follow_vals = [float(m.group(1)) for m in _re.finditer(r"follow_strength=([0-9.]+)", preset_block)]
+        self.assertEqual(len(follow_vals), 10)
+        for val in follow_vals:
+            self.assertGreaterEqual(val, 0.4, f"Built-in preset follow_strength={val} is below 0.40")
+        dl_pairs = [
+            (float(m.group(1)), float(m.group(2)))
+            for m in _re.finditer(r"dl_mult=([0-9.]+),\s*dl_min_mult=([0-9.]+)", preset_block)
+        ]
+        self.assertEqual(len(dl_pairs), 10)
+        for dmax_m, dmin_m in dl_pairs:
+            self.assertGreaterEqual(dmin_m, 0.0)
+            self.assertLessEqual(dmin_m, dmax_m)
 
 
 if __name__ == "__main__":

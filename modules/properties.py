@@ -1,4 +1,14 @@
 """v1.2.0 feature module; class bodies are kept behavior-compatible."""
+from bpy.props import (
+    BoolProperty,
+    BoolVectorProperty,
+    CollectionProperty,
+    EnumProperty,
+    FloatProperty,
+    IntProperty,
+    PointerProperty,
+    StringProperty,
+)
 from .core import *
 
 def _cb_solver_backend(self, context):
@@ -23,14 +33,65 @@ def _cb_gpu_xpbd_params(self, context):
     notify_livelink_dirty("PARAM")
 
 
+def _cb_distance_limit_params_updated(self, context):
+    from .selection_sync import is_syncing_selection_ui
+    if is_syncing_selection_ui():
+        return
+    from .gpu_solver import _tag_all_view3d_redraw, refresh_active_gpu_session
+    from .unity_livelink import notify_livelink_dirty
+    refresh_active_gpu_session(context)
+    notify_livelink_dirty("TOPOLOGY")
+    _tag_all_view3d_redraw()
+
+
+def _cb_distance_limit_lines_updated(self, context):
+    from .distance_limit import ensure_distance_overlay_handler
+    from .gpu_solver import _tag_all_view3d_redraw
+    if bool(getattr(self, "show_distance_limit_lines", False)):
+        ensure_distance_overlay_handler()
+    _tag_all_view3d_redraw()
+
+
 def _cb_gpu_auto_hide_proxies(self, context):
     from .gpu_solver import on_gpu_auto_hide_proxies_updated
     on_gpu_auto_hide_proxies_updated(self, context)
 
 
-def _cb_livelink_slider(self, context):
-    from .unity_livelink import on_livelink_slider_updated
-    on_livelink_slider_updated(self, context)
+def _make_sync_prop_cb(prop_name, livelink=False):
+    def _cb(self, context):
+        from .selection_sync import clear_mixed_field, is_syncing_selection_ui
+        if is_syncing_selection_ui():
+            return
+        clear_mixed_field(prop_name)
+        if livelink:
+            from .unity_livelink import on_livelink_slider_updated
+            on_livelink_slider_updated(self, context)
+    return _cb
+
+
+_UI_COLLIDER_SHAPE_MIXED_ITEMS_REF = []
+
+
+def _ui_collider_shape_mixed_items(self, context):
+    """Mixed-state dropdown proxy for collider shape (keeps real Enum clean)."""
+    global _UI_COLLIDER_SHAPE_MIXED_ITEMS_REF
+    _UI_COLLIDER_SHAPE_MIXED_ITEMS_REF = [
+        ("MIXED", "-", _ui_text(context, "多个碰撞体形状不同，保持不变或选择具体形状统一修改", "Mixed collider shapes")),
+        ("BOX", _ui_text(context, "盒体", "Box"), ""),
+        ("CAPSULE", _ui_text(context, "胶囊", "Capsule"), ""),
+        ("SPHERE", _ui_text(context, "球体", "Sphere"), ""),
+    ]
+    return _UI_COLLIDER_SHAPE_MIXED_ITEMS_REF
+
+
+def _cb_collider_shape_mixed(self, context):
+    from .selection_sync import clear_mixed_field, is_syncing_selection_ui
+    if is_syncing_selection_ui():
+        return
+    val = str(getattr(self, "ui_collider_shape_mixed", "MIXED"))
+    if val in {"BOX", "CAPSULE", "SPHERE"}:
+        clear_mixed_field("collider_shape")
+        self.collider_shape = val
 
 
 def _cb_livelink_world_param(self, context):
@@ -39,7 +100,7 @@ def _cb_livelink_world_param(self, context):
 
 
 class AYARBS_ChainPreset(bpy.types.PropertyGroup):
-    """A user preset stored in the .blend scene."""
+    """A user preset stored in the .blend scene (all 25 chain-panel fields)."""
 
     preset_name: StringProperty(name="预设名称", default="", description="Custom Preset Name")
     chain_radius: FloatProperty(default=0.01, min=0.001, unit="LENGTH", description="Body Radius")
@@ -50,7 +111,7 @@ class AYARBS_ChainPreset(bpy.types.PropertyGroup):
     follow_strength: FloatProperty(default=0.5, min=0.0, max=1.0, description="Root Follow Strength")
     spring_stiffness: FloatProperty(default=10.0, min=1.0, max=100.0, description="Chain Spring Stiffness")
     spring_damping: FloatProperty(default=7.5, min=1.0, max=100.0, description="Chain Spring Damping")
-    angular_spring_scale: FloatProperty(default=1.0, min=0.05, max=5.0, description="Multiplier separating angular spring stiffness/damping from linear anti-stretch springs")
+    angular_spring_scale: FloatProperty(default=1.0, min=0.0, max=5.0, soft_min=0.0, soft_max=2.0, step=1, precision=3, description="Multiplier separating angular spring stiffness/damping from linear anti-stretch springs (0.000 = off for pure-gravity drape)")
     use_angle_limit: BoolProperty(default=True, description="Enable angular rotation limits on chain joints to prevent physics explosions")
     max_swing_angle: FloatProperty(default=math.radians(45.0), min=0.0, max=MAX_SWING_ANGLE_RAD, subtype="ANGLE", unit="ROTATION", description="Maximum bend (swing) angle around local X/Z axes per joint")
     max_twist_angle: FloatProperty(default=math.radians(15.0), min=0.0, max=MAX_TWIST_ANGLE_RAD, subtype="ANGLE", unit="ROTATION", description="Maximum twist angle around bone local Y axis (capped at 85° to avoid Bullet gimbal lock)")
@@ -59,16 +120,38 @@ class AYARBS_ChainPreset(bpy.types.PropertyGroup):
     taper_mass_tip: FloatProperty(default=1.0, min=0.05, max=3.0, description="Tip multiplier for body mass from chain root (1.0) to tip")
     taper_stiffness_tip: FloatProperty(default=1.0, min=0.05, max=3.0, description="Tip multiplier for spring stiffness from chain root (1.0) to tip")
     taper_swing_tip: FloatProperty(default=1.0, min=0.2, max=3.0, description="Tip multiplier for max swing angle from chain root (1.0) to tip")
+    chain_collision_layers: BoolVectorProperty(
+        name="碰撞层",
+        size=MAX_COLLISION_BITS,
+        default=[index == RBS_COLLISION_BIT for index in range(MAX_COLLISION_BITS)],
+        description="Collision Layers",
+    )
+    distance_limit_match_mode: EnumProperty(
+        name="距离匹配方式",
+        items=(
+            ("CHAIN_NEAREST", "空间最近邻（同编号）", ""),
+            ("CHAIN_NUMBER", "按编号匹配（自动近邻）", ""),
+            ("CHAIN_ORDER", "按顺序匹配（自动近邻）", ""),
+            ("SELECTED_PAIR", "仅选中两骨", ""),
+        ),
+        default="CHAIN_NEAREST",
+    )
+    distance_limit_multiplier: FloatProperty(default=1.2, min=0.1, max=10.0)
+    distance_limit_min_multiplier: FloatProperty(default=0.5, min=0.0, max=1.0)
+    distance_limit_neighbor_count: IntProperty(default=2, min=1, max=6)
+    distance_limit_close_loop: BoolProperty(default=False)
+    distance_limit_tail_guard: BoolProperty(default=True)
+    distance_limit_layered_mesh: BoolProperty(default=False)
 
 class AYARBS_Settings(bpy.types.PropertyGroup):
-    chain_radius: FloatProperty(name="刚体半径", default=0.01, min=0.001, unit="LENGTH", description="Body Radius")
-    body_length_scale: FloatProperty(name="刚体长度比例", default=0.85, min=0.1, max=1.0, description="Body Length Scale")
+    chain_radius: FloatProperty(name="刚体半径", default=0.01, min=0.001, unit="LENGTH", description="Body Radius", update=_make_sync_prop_cb("chain_radius"))
+    body_length_scale: FloatProperty(name="刚体长度比例", default=0.85, min=0.1, max=1.0, description="Body Length Scale", update=_make_sync_prop_cb("body_length_scale"))
     # The first menu item is the built-in Default preset; matching the property
     # defaults keeps the initial panel selection and visible values consistent.
-    mass: FloatProperty(name="质量", default=0.5, min=0.001, description="Mass", update=_cb_livelink_slider)
-    linear_damping: FloatProperty(name="线性阻尼", default=0.85, min=0.0, max=1.0, description="Linear Damping", update=_cb_livelink_slider)
-    angular_damping: FloatProperty(name="角阻尼", default=0.45, min=0.0, max=1.0, description="Angular Damping", update=_cb_livelink_slider)
-    follow_strength: FloatProperty(name="根骨骼跟随强度", default=0.5, min=0.0, max=1.0, description="Root Follow Strength", update=_cb_livelink_slider)
+    mass: FloatProperty(name="质量", default=0.5, min=0.001, description="Mass", update=_make_sync_prop_cb("mass", livelink=True))
+    linear_damping: FloatProperty(name="线性阻尼", default=0.85, min=0.0, max=1.0, description="Linear Damping", update=_make_sync_prop_cb("linear_damping", livelink=True))
+    angular_damping: FloatProperty(name="角阻尼", default=0.45, min=0.0, max=1.0, description="Angular Damping", update=_make_sync_prop_cb("angular_damping", livelink=True))
+    follow_strength: FloatProperty(name="根骨骼跟随强度", default=0.5, min=0.0, max=1.0, description="Root Follow Strength", update=_make_sync_prop_cb("follow_strength", livelink=True))
     chain_collision_layers: BoolVectorProperty(
         name="碰撞层",
         size=MAX_COLLISION_BITS,
@@ -78,21 +161,21 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
             "colliders; several layers may be selected. Defaults to the last "
             "layer, which is what earlier versions used for every generated body"
         ),
-        update=_cb_livelink_slider,
+        update=_make_sync_prop_cb("chain_collision_layers", livelink=True),
     )
-    damped_follow_strength: FloatProperty(name="阻尼跟随强度", default=0.5, min=0.0, max=1.0, description="Damped Follow Strength")
-    spring_stiffness: FloatProperty(name="链条弹簧刚度", default=10.0, min=1.0, max=100.0, description="Chain Spring Stiffness", update=_cb_livelink_slider)
-    spring_damping: FloatProperty(name="链条弹簧阻尼", default=7.5, min=1.0, max=100.0, description="Chain Spring Damping", update=_cb_livelink_slider)
-    angular_spring_scale: FloatProperty(name="角度弹簧倍率", default=1.0, min=0.05, max=5.0, description="Multiplier separating angular spring stiffness/damping from linear anti-stretch springs", update=_cb_livelink_slider)
-    use_angle_limit: BoolProperty(name="启用最大旋转角度", default=True, description="Enable angular rotation limits on chain joints to prevent physics explosions", update=_cb_livelink_slider)
-    max_swing_angle: FloatProperty(name="最大摆动角度", default=math.radians(45.0), min=0.0, max=MAX_SWING_ANGLE_RAD, subtype="ANGLE", unit="ROTATION", description="Maximum bend (swing) angle around local X/Z axes per joint", update=_cb_livelink_slider)
-    max_twist_angle: FloatProperty(name="最大扭转角度", default=math.radians(15.0), min=0.0, max=MAX_TWIST_ANGLE_RAD, subtype="ANGLE", unit="ROTATION", description="Maximum twist angle around bone local Y axis (capped at 85° to avoid Bullet gimbal lock)", update=_cb_livelink_slider)
-    use_pose_angle_clamp: BoolProperty(name="骨骼角度硬钳位兜底", default=False, description="Add a local LIMIT_ROTATION constraint on simulated pose bones as a hard fallback if Bullet spikes")
-    taper_radius_tip: FloatProperty(name="末端半径倍率", default=1.0, min=0.1, max=3.0, description="Tip multiplier for body radius from chain root (1.0) to tip")
-    taper_mass_tip: FloatProperty(name="末端质量倍率", default=1.0, min=0.05, max=3.0, description="Tip multiplier for body mass from chain root (1.0) to tip")
-    taper_stiffness_tip: FloatProperty(name="末端刚度倍率", default=1.0, min=0.05, max=3.0, description="Tip multiplier for spring stiffness from chain root (1.0) to tip")
-    taper_swing_tip: FloatProperty(name="末端摆动角倍率", default=1.0, min=0.2, max=3.0, description="Tip multiplier for max swing angle from chain root (1.0) to tip")
-    collider_radius: FloatProperty(name="碰撞体半径", default=0.12, min=0.001, unit="LENGTH", description="Collider Radius")
+    damped_follow_strength: FloatProperty(name="阻尼跟随强度", default=0.5, min=0.0, max=1.0, description="Damped Follow Strength", update=_make_sync_prop_cb("damped_follow_strength"))
+    spring_stiffness: FloatProperty(name="链条弹簧刚度", default=10.0, min=1.0, max=100.0, description="Chain Spring Stiffness", update=_make_sync_prop_cb("spring_stiffness", livelink=True))
+    spring_damping: FloatProperty(name="链条弹簧阻尼", default=7.5, min=1.0, max=100.0, description="Chain Spring Damping", update=_make_sync_prop_cb("spring_damping", livelink=True))
+    angular_spring_scale: FloatProperty(name="角度弹簧倍率", default=1.0, min=0.0, max=5.0, soft_min=0.0, soft_max=2.0, step=1, precision=3, description="Multiplier separating angular spring stiffness/damping from linear anti-stretch springs (0.000 = off for pure-gravity drape)", update=_make_sync_prop_cb("angular_spring_scale", livelink=True))
+    use_angle_limit: BoolProperty(name="启用最大旋转角度", default=True, description="Enable angular rotation limits on chain joints to prevent physics explosions", update=_make_sync_prop_cb("use_angle_limit", livelink=True))
+    max_swing_angle: FloatProperty(name="最大摆动角度", default=math.radians(45.0), min=0.0, max=MAX_SWING_ANGLE_RAD, subtype="ANGLE", unit="ROTATION", description="Maximum bend (swing) angle around local X/Z axes per joint", update=_make_sync_prop_cb("max_swing_angle", livelink=True))
+    max_twist_angle: FloatProperty(name="最大扭转角度", default=math.radians(15.0), min=0.0, max=MAX_TWIST_ANGLE_RAD, subtype="ANGLE", unit="ROTATION", description="Maximum twist angle around bone local Y axis (capped at 85° to avoid Bullet gimbal lock)", update=_make_sync_prop_cb("max_twist_angle", livelink=True))
+    use_pose_angle_clamp: BoolProperty(name="骨骼角度硬钳位兜底", default=False, description="Add a local LIMIT_ROTATION constraint on simulated pose bones as a hard fallback if Bullet spikes", update=_make_sync_prop_cb("use_pose_angle_clamp"))
+    taper_radius_tip: FloatProperty(name="末端半径倍率", default=1.0, min=0.1, max=3.0, description="Tip multiplier for body radius from chain root (1.0) to tip", update=_make_sync_prop_cb("taper_radius_tip"))
+    taper_mass_tip: FloatProperty(name="末端质量倍率", default=1.0, min=0.05, max=3.0, description="Tip multiplier for body mass from chain root (1.0) to tip", update=_make_sync_prop_cb("taper_mass_tip"))
+    taper_stiffness_tip: FloatProperty(name="末端刚度倍率", default=1.0, min=0.05, max=3.0, description="Tip multiplier for spring stiffness from chain root (1.0) to tip", update=_make_sync_prop_cb("taper_stiffness_tip"))
+    taper_swing_tip: FloatProperty(name="末端摆动角倍率", default=1.0, min=0.2, max=3.0, description="Tip multiplier for max swing angle from chain root (1.0) to tip", update=_make_sync_prop_cb("taper_swing_tip"))
+    collider_radius: FloatProperty(name="碰撞体半径", default=0.12, min=0.001, unit="LENGTH", description="Collider Radius", update=_make_sync_prop_cb("collider_radius"))
     collider_shape: EnumProperty(
         name="碰撞形状",
         items=_collider_shape_items,
@@ -100,6 +183,15 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
         # EnumProperty callbacks use an integer item index for the default.
         # Keep CAPSULE as the second entry to preserve the previous default.
         default=1,
+        update=_make_sync_prop_cb("collider_shape"),
+    )
+    ui_collider_shape_mixed: EnumProperty(
+        name="碰撞形状",
+        items=_ui_collider_shape_mixed_items,
+        description="Collider Shape (Mixed)",
+        default=0,
+        options={"SKIP_SAVE"},
+        update=_cb_collider_shape_mixed,
     )
     ik_shape_size: FloatProperty(
         name="IK自定义物体缩放",
@@ -107,6 +199,7 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
         min=0.05,
         max=2.0,
         description="IK custom shape scale; the same value is applied to X, Y, and Z.",
+        update=_make_sync_prop_cb("ik_shape_size"),
     )
     colliders_visible: BoolProperty(name="显示碰撞体", default=True, description="Show Colliders")
     bodies_visible: BoolProperty(name="显示刚体代理", default=True, description="Show Body Proxies")
@@ -114,6 +207,74 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
     show_taper_settings: BoolProperty(name="展开根到梢渐变", default=False)
     show_preset_management: BoolProperty(name="展开预设管理", default=False)
     show_collision_layers: BoolProperty(name="展开碰撞层设置", default=False)
+    show_distance_limit_settings: BoolProperty(name="展开双骨骼距离限制", default=True)
+    distance_limit_multiplier: FloatProperty(
+        name="距离限制倍率",
+        default=1.2,
+        min=0.1,
+        max=10.0,
+        soft_min=1.0,
+        soft_max=3.0,
+        step=5,
+        precision=2,
+        description="Maximum allowed distance between the two bones as a multiple of their initial distance",
+    )
+    distance_limit_min_multiplier: FloatProperty(
+        name="最小距离倍率",
+        default=0.5,
+        min=0.0,
+        max=1.0,
+        soft_min=0.0,
+        soft_max=1.0,
+        step=5,
+        precision=2,
+        description="Minimum allowed distance between the two bones as a multiple of their initial distance (0.00 = disabled; default 0.50 prevents overlap/interpenetration)",
+    )
+    distance_limit_match_mode: EnumProperty(
+        name="距离匹配方式",
+        items=(
+            ("CHAIN_NEAREST", "空间最近邻（同编号）", "Select 2+ chain roots or bones; auto-connect each chain to its nearest 3D neighbors (left/right or front/back)"),
+            ("CHAIN_NUMBER", "按编号匹配（自动近邻）", "Select 2+ chain roots or bones; sort by root number and pair child bones sharing the same number"),
+            ("CHAIN_ORDER", "按顺序匹配（自动近邻）", "Select 2+ chain roots or bones; sort by root number and pair child bones by ordinal index"),
+            ("SELECTED_PAIR", "仅选中两骨", "Only constrain the two currently selected bones (supports single-pair manual tweaks or unsimulated bones)"),
+        ),
+        default="CHAIN_NEAREST",
+        description="How selected bones or bone chains are paired when creating/removing distance limits",
+    )
+    distance_limit_neighbor_count: IntProperty(
+        name="每链最近邻数",
+        default=2,
+        min=1,
+        max=6,
+        description="Number of nearest 3D neighbor chains to link per chain in Nearest Chains mode (2 = left & right / front & back ring, 3-4 = 2D layered grid)",
+    )
+    distance_limit_close_loop: BoolProperty(
+        name="多链首尾闭环",
+        default=False,
+        description="When 3 or more chains are selected, also link the last chain back to the first to form a closed ring (e.g. skirt hem)",
+    )
+    distance_limit_filter_selected: BoolProperty(
+        name="仅显示选中相关",
+        default=False,
+        description="Filter the distance limit list to only show pairs involving currently selected bones or chains",
+    )
+    distance_limit_tail_guard: BoolProperty(
+        name="同步限制骨梢",
+        default=True,
+        description="Also constrain bone tip (tail) separation in XPBD and anchor Bullet distance links at bone tails to prevent V-shaped splay",
+        update=_cb_distance_limit_params_updated,
+    )
+    distance_limit_layered_mesh: BoolProperty(
+        name="多层穿透连线",
+        default=False,
+        description="Relax Gabriel occlusion filtering in Nearest Chains mode so staggered multi-layer skirts or hair link both cross-layer and same-layer neighbors when K >= 3",
+    )
+    show_distance_limit_lines: BoolProperty(
+        name="显示距离连线",
+        default=True,
+        description="Draw bone distance-limit lines in the 3D Viewport (amber = within limit, coral-red = stretched past max, cyan-blue = compressed below min)",
+        update=_cb_distance_limit_lines_updated,
+    )
     show_xpbd_calibration: BoolProperty(name="展开XPBD校准参数", default=False)
     show_unity_advanced: BoolProperty(name="展开Unity高级导出选项", default=False)
     show_unity_livelink: BoolProperty(name="展开WebSocket Live Link", default=False)
@@ -259,6 +420,56 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
     unity_include_vanilla: BoolProperty(name="包含原生刚体", default=True)
     unity_export_animations: BoolProperty(name="导出动画", default=True)
     unity_binary_threshold: IntProperty(name="二进制阈值", default=2000, min=0)
+    unity_material_mode: EnumProperty(
+        name="材质贴图模式",
+        description="导出时优先将 Blender 着色器无损转为 Unity 兼容的 Image Texture -> Principled BSDF（导完自动还原原 .blend 材质）",
+        items=(
+            ("TEXTURE_OR_BAKE", "贴图优先 + 自动烘焙", "优先复用已有贴图（目录/节点/网格同名图集）；缺失贴图的程序化着色器自动用 Cycles 烘焙后贴上"),
+            ("FORCE_BAKE", "导出时全部烘焙", "直接用 Cycles 将每个网格的 Blender 着色器重新烘焙为 PNG 并贴到 Principled BSDF 上"),
+            ("TEXTURE_PRIORITY", "仅贴图优先 (不烘焙)", "仅自动匹配并绑定已有贴图，不执行 Cycles 烘焙（速度最快）"),
+            ("KEEP_ORIGINAL", "保持原材质", "不做材质转换，按 Blender 原生 FBX/glTF 规则导出"),
+        ),
+        default="TEXTURE_OR_BAKE",
+    )
+    unity_texture_dir: StringProperty(
+        name="贴图目录(可选)",
+        description="可选：优先搜索此目录中的同名贴图；留空时自动搜索导出目录 Textures/ 及 .blend 同级 Texture(s)/",
+        default="",
+        subtype="DIR_PATH",
+    )
+    unity_bake_resolution: EnumProperty(
+        name="烘焙分辨率",
+        description="自动烘焙贴图输出尺寸（像素）",
+        items=(
+            ("1024", "1024 × 1024", "快速预览与小物件"),
+            ("2048", "2048 × 2048", "推荐默认值，兼顾清晰度与导出速度"),
+            ("4096", "4096 × 4096", "高清特写（头发/大面积服装）"),
+        ),
+        default="2048",
+    )
+    unity_bake_margin: IntProperty(
+        name="烘焙扩边 (px)",
+        description="UV 岛外扩像素数，防止 Unity Mipmap 缩小时接缝出现黑线（推荐 8~16）",
+        default=8,
+        min=0,
+        max=64,
+    )
+    unity_bake_type: EnumProperty(
+        name="烘焙通道",
+        description="Cycles 自动烘焙通道类型（AUTO 会对 Emission/颜色节点用 EMIT，对 BSDF 用纯色 DIFFUSE，混用时自动统一为无光照 EMIT）",
+        items=(
+            ("AUTO", "自动 (无光照纯色)", "自动识别 Emission / Principled / Toon 及混合材质，输出不受场景灯光影响的干净底色贴图"),
+            ("EMIT", "仅自发光 (Emit)", "适合 BAKE OUTPUT / NPR / Emission 程序化节点"),
+            ("DIFFUSE", "仅漫射底色 (Diffuse)", "仅烘焙 Principled/Diffuse 的 Color 通道（不含阴影）"),
+            ("COMBINED", "完整光照 (Combined)", "将场景灯光与阴影一并烘焙进贴图"),
+        ),
+        default="AUTO",
+    )
+    unity_embed_textures: BoolProperty(
+        name="FBX内嵌贴图",
+        description="关闭（推荐）：使用相对路径 Textures/*.png 避免 FBX 体积翻倍；开启：将贴图一并打入 FBX 文件",
+        default=False,
+    )
     unity_last_report_summary: StringProperty(name="Unity状态", default="", options={"SKIP_SAVE"})
     unity_last_report_errors: IntProperty(name="Unity错误", default=0, min=0, options={"SKIP_SAVE"})
     unity_last_report_warnings: IntProperty(name="Unity警告", default=0, min=0, options={"SKIP_SAVE"})
@@ -377,6 +588,11 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
         name="播放单遍蒙皮加速",
         default=True,
         description="Pipeline GPU readback into frame_change_pre during playback to eliminate double CPU armature skinning and overlap GPU compute with viewport draw",
+    )
+    gpu_body_collisions: BoolProperty(
+        name="动态刚体互撞",
+        default=True,
+        description="Enable dynamic-body to dynamic-body collisions (e.g. Hair vs Skirt on shared collision layers) in GPU XPBD preview and bake",
     )
     gpu_preview_active: BoolProperty(name="GPU预览运行中", default=False, options={"SKIP_SAVE"})
     gpu_active_backend: StringProperty(name="当前活跃后端", default="", options={"SKIP_SAVE"})

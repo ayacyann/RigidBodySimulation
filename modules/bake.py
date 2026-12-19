@@ -131,32 +131,6 @@ def _store_estimate(
     return total, finish
 
 
-def _measure_and_store_estimate(
-    context, scene, settings, point_cache, frame_start, frame_end
-):
-    """Time 5-10 baked frames, store the prediction and return its report text."""
-    frames = max(int(frame_end) - int(frame_start) + 1, 1)
-    samples = _probe_samples(frames)
-    measured = _probe_bake_cost(
-        context, settings, point_cache, frame_start, frame_end, samples
-    )
-    if not measured:
-        return ""
-    setup, per_frame = measured
-    total, finish = _store_estimate(
-        scene, settings, frame_start, frame_end, setup, per_frame, context
-    )
-    fps = 1.0 / per_frame if per_frame > 0.0 else 0.0
-    verbose = (
-        f"预烘焙 {samples} 帧测速：约 {fps:.1f} 帧/秒"
-        f"（{per_frame:.3f} 秒/帧，固定开销 {setup:.2f} 秒）"
-        f"→ {frames} 帧预计总耗时 {_format_duration(total)}，"
-        f"预计 {finish.strftime('%H:%M:%S')} 完成"
-    )
-    print("RBS bake estimate: " + verbose)
-    return verbose
-
-
 class AYARBS_OT_estimate_bake_cache(bpy.types.Operator):
     """Measure the bake speed and show the prediction in the sidebar.
 

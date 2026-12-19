@@ -45,11 +45,16 @@ ROTATION_TRANSFER_PREFIX = "RBS_ROTATION_TRANSFER_"
 DAMPED_FOLLOW_PREFIX = "RBS_DAMPED_FOLLOW_"
 BODY_LIMIT_DISTANCE_PREFIX = "RBS_LIMIT_DISTANCE_"
 LIMIT_TARGET_PREFIX = "RBS_LIMIT_TARGET_"
+DISTANCE_LINK_PREFIX = "RBS_DIST_LINK_"
+DISTANCE_CONSTRAINT_PREFIX = "RBS_DIST_CON_"
+DISTANCE_ANCHOR_PREFIX = "RBS_DIST_ANCHOR_"
+DISTANCE_OBJECT_KINDS = frozenset({"DISTANCE_LINK", "DISTANCE_CONSTRAINT", "DISTANCE_ANCHOR"})
 SIMULATION_LIMIT_ROTATION_NAME = f"{PREFIX}SIMULATION_LIMIT_ROTATION"
 # Module-level UI stats cache to avoid scanning bpy.data.objects on every redraw.
 _UI_CACHE_GENERATION = 0
 _ARMATURE_STATS_CACHE = {}
 _SUBSURF_MODIFIERS_CACHE = {}
+_DISTANCE_LIMITS_CACHE = {}
 # Kept for migration of files made by the earlier object-level
 # LIMIT_DISTANCE implementation. New chains use native rigid-body joints.
 REFERENCE_ARMATURE_PREFIX = "RBS_REFERENCE_"
@@ -77,9 +82,6 @@ BODY_PROXY_KINDS = frozenset({"BODY"})
 # bake button is covered by ``point_cache.is_baking``; this flag additionally
 # covers the window before and after the bake operator runs.
 _BAKE_SUSPENDED = False
-# Set while a bake runs off the pre-sampled follower keyframes: the imperative
-# follow path must then stay out of the way so it cannot fight the animation.
-_BAKE_FOLLOW_KEYS_ACTIVE = False
 _UPDATING_STATIC_IK = False
 _UPDATING_INITIAL_FOLLOW = False
 _UPDATING_DYNAMIC_ROOT_ANCHORS = False
@@ -100,6 +102,11 @@ def _suspend_follow_handlers():
         yield
     finally:
         _SUSPEND_FOLLOW_DEPTH = max(0, _SUSPEND_FOLLOW_DEPTH - 1)
+
+
+def _is_follow_suspended():
+    """Return True while depsgraph follow callbacks are temporarily paused."""
+    return bool(_SUSPEND_FOLLOW_DEPTH > 0)
 
 
 def _is_chinese_ui(context=None):
@@ -155,6 +162,7 @@ _PROPERTY_TOOLTIPS = {
     "Chain Spring Damping": "链条弹簧阻尼：面板值按 1–100 显示，创建刚体时内部乘以 10000。",
     "Collider Radius": "碰撞体半径：骨骼碰撞体的半径或半厚度。",
     "Collider Shape": "碰撞形状：骨骼碰撞体使用的形状。",
+    "Collider Shape (Mixed)": "碰撞形状（混合）：当前选中多个碰撞体形状不同；保持 '-' 则保留各自原形状，选择具体形状可统一设置。",
     "Rigid-Body Chain Preset": "刚体链预设：选择一组预设的刚体链参数。",
     "Custom Preset Name": "自定义预设名称：保存用户刚体链参数时使用的名称。",
     "Show Colliders": "显示碰撞体：显示或隐藏碰撞体代理，隐藏只影响视图，物理仍然生效。",
@@ -167,7 +175,7 @@ _PROPERTY_TOOLTIPS = {
     "Maximum bend (swing) angle around local X/Z axes per joint": "最大摆动角度：单节关节绕骨骼局部 X/Z 轴允许的最大弯曲角度（0°–170°）。",
     "Maximum twist angle around bone local Y axis (capped at 85° to avoid Bullet gimbal lock)": "最大扭转角度：单节关节绕骨骼局部 Y 轴允许的最大扭转角度（上限 85° 以避开 Bullet 万向节死锁）。",
     "Add a local LIMIT_ROTATION constraint on simulated pose bones as a hard fallback if Bullet spikes": "骨骼角度硬钳位兜底：在骨骼约束栈末尾追加局部 LIMIT_ROTATION 硬限位，并对相连子骨启用防脱节吸附。",
-    "Multiplier separating angular spring stiffness/damping from linear anti-stretch springs": "角度弹簧倍率：将角度弹簧刚度/阻尼与线性防拉伸弹簧分开缩放，数值越小摆动越柔软。",
+    "Multiplier separating angular spring stiffness/damping from linear anti-stretch springs (0.000 = off for pure-gravity drape)": "角度弹簧倍率：将角度弹簧刚度/阻尼与线性防拉伸弹簧分开缩放；设为 0.000 可关闭角度恢复弹簧，实现纯重力自然下垂（仍保留防拉伸线弹簧）。",
     "Tip multiplier for body radius from chain root (1.0) to tip": "末端半径倍率：从链根（1.0）到末端线性渐变刚体半径。",
     "Tip multiplier for body mass from chain root (1.0) to tip": "末端质量倍率：从链根（1.0）到末端线性渐变刚体质量（发梢更轻可减少末端抽搐）。",
     "Tip multiplier for spring stiffness from chain root (1.0) to tip": "末端刚度倍率：从链根（1.0）到末端线性渐变弹簧刚度。",
@@ -180,6 +188,15 @@ _PROPERTY_TOOLTIPS = {
     "Temporal quaternion smoothing for live GPU preview (0 = raw physics, higher = smoother)": "实时姿态平滑：对 GPU 预览骨骼旋转做帧率无关球面插值滤波（0 = 原始物理，越大越顺滑）。",
     "Automatically hide frozen Bullet body proxy meshes while XPBD (GPU) preview is active, and restore when switching back": "GPU 预览时自动隐藏静止的白色 Bullet 刚体代理网格，切回 Bullet (CPU) 时按原设置自动恢复。",
     "Pipeline GPU readback into frame_change_pre during playback to eliminate double CPU armature skinning and overlap GPU compute with viewport draw": "播放单遍加速：动画播放时将 GPU 求解与视口渲染异步重叠，并在下一帧求值前写骨，避免每帧重复计算两遍 CPU 蒙皮（暂停拖帧时自动保持严格同帧）。",
+    "Enable dynamic-body to dynamic-body collisions (e.g. Hair vs Skirt on shared collision layers) in GPU XPBD preview and bake": "动态刚体互撞：在 GPU XPBD 实时预览与烘焙中开启同层动态刚体之间的碰撞（如头发 ↔ 裙摆），自动跳过同链及距离限制相邻链以防自炸。",
+    "Maximum allowed distance between the two bones as a multiple of their initial distance": "距离限制倍率：两根骨骼在模拟中允许相隔的最大距离为初始距离的该倍率（1.0 = 不超过初始距离，推荐 1.1–1.5 防裙摆/头发裂开）。",
+    "How selected bones or bone chains are paired when creating/removing distance limits": "距离匹配方式：「空间最近邻链」（选多根链根骨，按 3D 距离自动连接左右/前后最近链）、「按链编号匹配」、「按链节顺序匹配」或「仅选中两骨」。",
+    "Number of nearest 3D neighbor chains to link per chain in Nearest Chains mode (2 = left & right / front & back ring, 3-4 = 2D layered grid)": "每链最近邻数：空间最近邻模式下每条链最多连接的相邻链数（2 = 左右/前后闭环或排成一排；3–4 = 多层网格）。",
+    "When 3 or more chains are selected, also link the last chain back to the first to form a closed ring (e.g. skirt hem)": "多链首尾闭环：选中 3 条及以上刚体链时，按根骨编号排序并在相邻链间配对后，自动把最后一条链与第一条链首尾相连（适合裙摆一圈）。",
+    "Filter the distance limit list to only show pairs involving currently selected bones or chains": "仅显示选中相关：只列出包含当前选中骨骼的距离限制，方便快速定位与清除错误配对。",
+    "Also constrain bone tip (tail) separation in XPBD and anchor Bullet distance links at bone tails to prevent V-shaped splay": "同步限制骨梢：在 XPBD 中同时约束骨骼中点与末端（Tail）间距，并在 Bullet 中将距离连杆锚定到骨骼末端，防止 V 字形张裂。",
+    "Relax Gabriel occlusion filtering in Nearest Chains mode so staggered multi-layer skirts or hair link both cross-layer and same-layer neighbors when K >= 3": "多层穿透连线：放宽空间最近邻的 Gabriel 遮挡过滤，使交错双层裙摆或发束在 K ≥ 3 时同时连接跨层与同层左右邻链。",
+    "Draw bone distance-limit lines in the 3D Viewport (amber = within limit, coral-red = stretched past limit)": "显示距离连线：在 3D 视口中直接绘制距离限制连线（琥珀色 = 正常，珊瑚红 = 已超出限制倍率）。",
     # Collapsible sub-panel headers (English -> Chinese)
     "Solver & Preview": "解算与预览",
     "Rigid-Body Cache Bake": "刚体缓存烘焙",
@@ -210,6 +227,7 @@ def _invalidate_ui_cache():
     _UI_CACHE_GENERATION += 1
     _ARMATURE_STATS_CACHE.clear()
     _SUBSURF_MODIFIERS_CACHE.clear()
+    _DISTANCE_LIMITS_CACHE.clear()
 
 
 def _clamp_swing_twist_rad(swing_rad, twist_rad):
@@ -307,6 +325,36 @@ def _armature_stats_cached(armature, scene=None):
     stats = (len(chains), bodies, colliders, joints, muted_flag, has_baked_frames)
     _ARMATURE_STATS_CACHE[arm_name] = (cache_key, stats)
     return stats
+
+
+def _armature_distance_limits_cached(armature):
+    """Return cached tuple of ``(dist_id, bone_a, bone_b, multiplier, init_dist, max_dist, min_mult, min_dist)``."""
+    if armature is None or armature.type != "ARMATURE":
+        return ()
+    arm_name = armature.name
+    cache_key = (arm_name, _UI_CACHE_GENERATION, len(bpy.data.objects))
+    cached = _DISTANCE_LIMITS_CACHE.get(arm_name)
+    if cached is not None and cached[0] == cache_key:
+        return cached[1]
+    entries = []
+    for obj in bpy.data.objects:
+        if not obj.get("rbs_generated") or obj.get("rbs_armature") != arm_name:
+            continue
+        if obj.get("rbs_kind") != "DISTANCE_CONSTRAINT" or obj.get("rbs_dist_role") != "SLIDER_LIMIT":
+            continue
+        dist_id = str(obj.get("rbs_dist_id", "") or "")
+        bone_a = str(obj.get("rbs_bone_a", "") or "")
+        bone_b = str(obj.get("rbs_bone_b", "") or "")
+        mult = float(obj.get("rbs_dist_multiplier", 1.2))
+        init_dist = float(obj.get("rbs_initial_distance", 0.0))
+        max_dist = float(obj.get("rbs_max_distance", 0.0))
+        min_mult = float(obj.get("rbs_dist_min_multiplier", 0.0))
+        min_dist = float(obj.get("rbs_min_distance", 0.0))
+        entries.append((dist_id, bone_a, bone_b, mult, init_dist, max_dist, min_mult, min_dist))
+    entries.sort(key=lambda item: (item[1], item[2], item[0]))
+    result = tuple(entries)
+    _DISTANCE_LIMITS_CACHE[arm_name] = (cache_key, result)
+    return result
 
 
 def _bake_estimate_signature(scene, frame_start, frame_end, world=None):
@@ -520,98 +568,251 @@ _CHAIN_PRESET_FIELDS = (
     "taper_mass_tip",
     "taper_stiffness_tip",
     "taper_swing_tip",
+    "chain_collision_layers",
+    "distance_limit_match_mode",
+    "distance_limit_multiplier",
+    "distance_limit_min_multiplier",
+    "distance_limit_neighbor_count",
+    "distance_limit_close_loop",
+    "distance_limit_tail_guard",
+    "distance_limit_layered_mesh",
 )
+_VALID_DISTANCE_MATCH_MODES = frozenset(
+    {"CHAIN_NEAREST", "CHAIN_NUMBER", "CHAIN_ORDER", "SELECTED_PAIR"}
+)
+
+
+def _make_preset_entry(
+    label,
+    *,
+    chain_radius,
+    body_length_scale,
+    mass,
+    linear_damping,
+    angular_damping,
+    follow_strength,
+    spring_stiffness,
+    spring_damping,
+    angular_spring_scale,
+    use_angle_limit,
+    max_swing_deg,
+    max_twist_deg,
+    use_pose_angle_clamp,
+    taper_radius_tip,
+    taper_mass_tip,
+    taper_stiffness_tip,
+    taper_swing_tip,
+    dl_mode="CHAIN_NEAREST",
+    dl_mult=1.20,
+    dl_min_mult=0.50,
+    dl_k=2,
+    dl_loop=False,
+    dl_tail=True,
+    dl_layered=False,
+    layers=None,
+):
+    layer_tuple = tuple(RBS_COLLISION_BITS) if layers is None else tuple(bool(v) for v in layers[:MAX_COLLISION_BITS])
+    if len(layer_tuple) < MAX_COLLISION_BITS:
+        layer_tuple = layer_tuple + (False,) * (MAX_COLLISION_BITS - len(layer_tuple))
+    return {
+        "label": label,
+        "chain_radius": float(chain_radius),
+        "body_length_scale": float(body_length_scale),
+        "mass": float(mass),
+        "linear_damping": float(linear_damping),
+        "angular_damping": float(angular_damping),
+        "follow_strength": float(follow_strength),
+        "spring_stiffness": float(spring_stiffness),
+        "spring_damping": float(spring_damping),
+        "angular_spring_scale": float(angular_spring_scale),
+        "use_angle_limit": bool(use_angle_limit),
+        "max_swing_angle": math.radians(max_swing_deg),
+        "max_twist_angle": math.radians(max_twist_deg),
+        "use_pose_angle_clamp": bool(use_pose_angle_clamp),
+        "taper_radius_tip": float(taper_radius_tip),
+        "taper_mass_tip": float(taper_mass_tip),
+        "taper_stiffness_tip": float(taper_stiffness_tip),
+        "taper_swing_tip": float(taper_swing_tip),
+        "chain_collision_layers": layer_tuple,
+        "distance_limit_match_mode": str(dl_mode),
+        "distance_limit_multiplier": float(dl_mult),
+        "distance_limit_min_multiplier": float(dl_min_mult),
+        "distance_limit_neighbor_count": int(dl_k),
+        "distance_limit_close_loop": bool(dl_loop),
+        "distance_limit_tail_guard": bool(dl_tail),
+        "distance_limit_layered_mesh": bool(dl_layered),
+    }
+
+
+def _coerce_preset_layers(raw, fallback=None):
+    """Normalize collision-layer values from bool vectors, JSON bool lists, or 1-based layer ints."""
+    default_bits = list(RBS_COLLISION_BITS if fallback is None else fallback)
+    if raw is None:
+        return default_bits
+    try:
+        items = list(raw)
+    except TypeError:
+        return default_bits
+    if not items:
+        return default_bits
+    if all(isinstance(v, bool) for v in items):
+        bits = [bool(v) for v in items[:MAX_COLLISION_BITS]]
+        if len(bits) < MAX_COLLISION_BITS:
+            bits.extend([False] * (MAX_COLLISION_BITS - len(bits)))
+        return bits if any(bits) else default_bits
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in items) and len(items) < MAX_COLLISION_BITS:
+        bits = [False] * MAX_COLLISION_BITS
+        for num in items:
+            if 1 <= num <= MAX_COLLISION_BITS:
+                bits[num - 1] = True
+        return bits if any(bits) else default_bits
+    bits = [bool(v) for v in items[:MAX_COLLISION_BITS]]
+    if len(bits) < MAX_COLLISION_BITS:
+        bits.extend([False] * (MAX_COLLISION_BITS - len(bits)))
+    return bits if any(bits) else default_bits
+
+
+def _copy_preset_field(dst, src, field, default_val):
+    """Copy one preset field from a dict or PropertyGroup into *dst* with type safety."""
+    if isinstance(src, dict):
+        raw = src.get(field, default_val)
+    else:
+        raw = getattr(src, field, default_val)
+    if raw is None:
+        raw = default_val
+    if field == "chain_collision_layers":
+        coerced = _coerce_preset_layers(raw, default_val)
+        setattr(dst, field, coerced)
+        return
+    if field == "distance_limit_match_mode":
+        mode = str(raw)
+        coerced = mode if mode in _VALID_DISTANCE_MATCH_MODES else str(default_val)
+    elif isinstance(default_val, bool):
+        coerced = bool(raw)
+    elif isinstance(default_val, int):
+        try:
+            coerced = int(raw)
+        except (TypeError, ValueError):
+            coerced = int(default_val)
+    else:
+        try:
+            coerced = float(raw)
+        except (TypeError, ValueError):
+            coerced = float(default_val)
+    try:
+        if getattr(dst, field) == coerced:
+            return
+    except (AttributeError, TypeError, ValueError):
+        pass
+    setattr(dst, field, coerced)
+
+
 _BUILTIN_CHAIN_PRESETS = {
-    "DEFAULT": {
-        "label": "默认",
-        "chain_radius": 0.01,
-        "body_length_scale": 0.85,
-        "mass": 0.5,
-        "linear_damping": 0.85,
-        "angular_damping": 0.45,
-        "follow_strength": 0.5,
-        "spring_stiffness": 10.0,
-        "spring_damping": 7.5,
-        "angular_spring_scale": 1.0,
-        "use_angle_limit": True,
-        "max_swing_angle": math.radians(45.0),
-        "max_twist_angle": math.radians(15.0),
-        "use_pose_angle_clamp": False,
-        "taper_radius_tip": 1.0,
-        "taper_mass_tip": 1.0,
-        "taper_stiffness_tip": 1.0,
-        "taper_swing_tip": 1.0,
-    },
-    "SKIRT": {
-        "label": "裙摆",
-        "chain_radius": 0.01,
-        "body_length_scale": 0.85,
-        "mass": 0.5,
-        "linear_damping": 0.85,
-        "angular_damping": 0.45,
-        "follow_strength": 0.5,
-        "spring_stiffness": 10.0,
-        "spring_damping": 7.5,
-        "angular_spring_scale": 1.0,
-        "use_angle_limit": True,
-        "max_swing_angle": math.radians(40.0),
-        "max_twist_angle": math.radians(10.0),
-        "use_pose_angle_clamp": False,
-        "taper_radius_tip": 1.0,
-        "taper_mass_tip": 1.0,
-        "taper_stiffness_tip": 1.0,
-        "taper_swing_tip": 1.0,
-    },
-    "HAIR": {
-        "label": "头发",
-        "chain_radius": 0.02,
-        "body_length_scale": 0.80,
-        "mass": 1.5,
-        "linear_damping": 0.95,
-        "angular_damping": 0.55,
-        "follow_strength": 0.5,
-        "spring_stiffness": 15.0,
-        "spring_damping": 10.0,
-        "angular_spring_scale": 1.0,
-        "use_angle_limit": True,
-        "max_swing_angle": math.radians(50.0),
-        "max_twist_angle": math.radians(15.0),
-        "use_pose_angle_clamp": False,
-        "taper_radius_tip": 1.0,
-        "taper_mass_tip": 1.0,
-        "taper_stiffness_tip": 1.0,
-        "taper_swing_tip": 1.0,
-    },
-    "RIBBON": {
-        "label": "飘带",
-        "chain_radius": 0.005,
-        "body_length_scale": 0.85,
-        "mass": 0.25,
-        "linear_damping": 0.75,
-        "angular_damping": 0.65,
-        "follow_strength": 0.5,
-        "spring_stiffness": 7.5,
-        "spring_damping": 5.0,
-        "angular_spring_scale": 0.8,
-        "use_angle_limit": True,
-        "max_swing_angle": math.radians(65.0),
-        "max_twist_angle": math.radians(25.0),
-        "use_pose_angle_clamp": False,
-        "taper_radius_tip": 1.0,
-        "taper_mass_tip": 1.0,
-        "taper_stiffness_tip": 1.0,
-        "taper_swing_tip": 1.0,
-    },
+    "DEFAULT": _make_preset_entry(
+        "默认",
+        chain_radius=0.01, body_length_scale=0.85, mass=0.50,
+        linear_damping=0.85, angular_damping=0.45, follow_strength=0.50,
+        spring_stiffness=10.0, spring_damping=7.5, angular_spring_scale=1.0,
+        use_angle_limit=True, max_swing_deg=45.0, max_twist_deg=15.0, use_pose_angle_clamp=False,
+        taper_radius_tip=1.00, taper_mass_tip=1.00, taper_stiffness_tip=1.00, taper_swing_tip=1.00,
+        dl_mode="CHAIN_NEAREST", dl_mult=1.20, dl_min_mult=0.50, dl_k=2, dl_loop=False, dl_tail=True, dl_layered=False,
+    ),
+    "HAIR": _make_preset_entry(
+        "长发（自然垂落）",
+        chain_radius=0.028, body_length_scale=0.82, mass=0.90,
+        linear_damping=0.40, angular_damping=0.45, follow_strength=0.55,
+        spring_stiffness=12.0, spring_damping=8.0, angular_spring_scale=0.005,
+        use_angle_limit=True, max_swing_deg=85.0, max_twist_deg=20.0, use_pose_angle_clamp=False,
+        taper_radius_tip=0.90, taper_mass_tip=0.65, taper_stiffness_tip=0.80, taper_swing_tip=1.25,
+        dl_mode="CHAIN_NEAREST", dl_mult=1.15, dl_min_mult=0.50, dl_k=2, dl_loop=False, dl_tail=True, dl_layered=False,
+    ),
+    "HAIR_SHORT": _make_preset_entry(
+        "刘海 / 短发",
+        chain_radius=0.016, body_length_scale=0.80, mass=0.60,
+        linear_damping=0.55, angular_damping=0.55, follow_strength=0.60,
+        spring_stiffness=14.0, spring_damping=9.0, angular_spring_scale=0.060,
+        use_angle_limit=True, max_swing_deg=40.0, max_twist_deg=12.0, use_pose_angle_clamp=False,
+        taper_radius_tip=0.85, taper_mass_tip=0.75, taper_stiffness_tip=0.85, taper_swing_tip=1.20,
+        dl_mode="CHAIN_NEAREST", dl_mult=1.15, dl_min_mult=0.50, dl_k=2, dl_loop=False, dl_tail=True, dl_layered=False,
+    ),
+    "SKIRT": _make_preset_entry(
+        "裙摆（单层/百褶）",
+        chain_radius=0.024, body_length_scale=0.85, mass=1.00,
+        linear_damping=0.45, angular_damping=0.50, follow_strength=0.50,
+        spring_stiffness=10.0, spring_damping=7.5, angular_spring_scale=0.025,
+        use_angle_limit=True, max_swing_deg=65.0, max_twist_deg=12.0, use_pose_angle_clamp=False,
+        taper_radius_tip=1.50, taper_mass_tip=0.85, taper_stiffness_tip=0.85, taper_swing_tip=1.25,
+        dl_mode="CHAIN_NEAREST", dl_mult=1.20, dl_min_mult=0.55, dl_k=2, dl_loop=True, dl_tail=True, dl_layered=False,
+    ),
+    "SKIRT_LAYERED": _make_preset_entry(
+        "多层蓬蓬裙",
+        chain_radius=0.025, body_length_scale=0.85, mass=1.10,
+        linear_damping=0.48, angular_damping=0.52, follow_strength=0.50,
+        spring_stiffness=11.0, spring_damping=8.0, angular_spring_scale=0.020,
+        use_angle_limit=True, max_swing_deg=70.0, max_twist_deg=12.0, use_pose_angle_clamp=False,
+        taper_radius_tip=1.75, taper_mass_tip=0.90, taper_stiffness_tip=0.85, taper_swing_tip=1.25,
+        dl_mode="CHAIN_NEAREST", dl_mult=1.20, dl_min_mult=0.55, dl_k=3, dl_loop=True, dl_tail=True, dl_layered=True,
+    ),
+    "RIBBON": _make_preset_entry(
+        "飘带 / 丝带",
+        chain_radius=0.008, body_length_scale=0.85, mass=0.25,
+        linear_damping=0.30, angular_damping=0.40, follow_strength=0.45,
+        spring_stiffness=8.0, spring_damping=5.5, angular_spring_scale=0.000,
+        use_angle_limit=True, max_swing_deg=100.0, max_twist_deg=35.0, use_pose_angle_clamp=False,
+        taper_radius_tip=0.85, taper_mass_tip=0.60, taper_stiffness_tip=0.80, taper_swing_tip=1.35,
+        dl_mode="CHAIN_NEAREST", dl_mult=1.30, dl_min_mult=0.40, dl_k=2, dl_loop=False, dl_tail=True, dl_layered=False,
+    ),
+    "CAPE_SLEEVE": _make_preset_entry(
+        "披风 / 广袖",
+        chain_radius=0.028, body_length_scale=0.85, mass=1.00,
+        linear_damping=0.42, angular_damping=0.48, follow_strength=0.50,
+        spring_stiffness=10.0, spring_damping=7.5, angular_spring_scale=0.012,
+        use_angle_limit=True, max_swing_deg=80.0, max_twist_deg=18.0, use_pose_angle_clamp=False,
+        taper_radius_tip=1.40, taper_mass_tip=0.80, taper_stiffness_tip=0.80, taper_swing_tip=1.25,
+        dl_mode="CHAIN_NEAREST", dl_mult=1.25, dl_min_mult=0.50, dl_k=2, dl_loop=False, dl_tail=True, dl_layered=False,
+    ),
+    "TAIL_EAR": _make_preset_entry(
+        "尾巴 / 兽耳",
+        chain_radius=0.025, body_length_scale=0.85, mass=0.80,
+        linear_damping=0.35, angular_damping=0.40, follow_strength=0.65,
+        spring_stiffness=16.0, spring_damping=8.5, angular_spring_scale=0.100,
+        use_angle_limit=True, max_swing_deg=55.0, max_twist_deg=25.0, use_pose_angle_clamp=False,
+        taper_radius_tip=0.70, taper_mass_tip=0.50, taper_stiffness_tip=0.65, taper_swing_tip=1.35,
+        dl_mode="CHAIN_NEAREST", dl_mult=1.25, dl_min_mult=0.50, dl_k=2, dl_loop=False, dl_tail=True, dl_layered=False,
+    ),
+    "ACCESSORY": _make_preset_entry(
+        "挂件 / 金属饰品",
+        chain_radius=0.012, body_length_scale=0.85, mass=1.80,
+        linear_damping=0.18, angular_damping=0.28, follow_strength=0.45,
+        spring_stiffness=25.0, spring_damping=12.0, angular_spring_scale=0.000,
+        use_angle_limit=True, max_swing_deg=75.0, max_twist_deg=15.0, use_pose_angle_clamp=False,
+        taper_radius_tip=1.00, taper_mass_tip=1.15, taper_stiffness_tip=1.00, taper_swing_tip=1.00,
+        dl_mode="SELECTED_PAIR", dl_mult=1.15, dl_min_mult=0.50, dl_k=2, dl_loop=False, dl_tail=True, dl_layered=False,
+    ),
+    "SOFT_ELASTIC": _make_preset_entry(
+        "弹性软体",
+        chain_radius=0.035, body_length_scale=0.80, mass=0.60,
+        linear_damping=0.38, angular_damping=0.48, follow_strength=0.75,
+        spring_stiffness=16.0, spring_damping=8.0, angular_spring_scale=0.180,
+        use_angle_limit=True, max_swing_deg=25.0, max_twist_deg=10.0, use_pose_angle_clamp=False,
+        taper_radius_tip=1.00, taper_mass_tip=0.85, taper_stiffness_tip=1.00, taper_swing_tip=1.00,
+        dl_mode="SELECTED_PAIR", dl_mult=1.10, dl_min_mult=0.60, dl_k=2, dl_loop=False, dl_tail=True, dl_layered=False,
+    ),
 }
 
-# Scene presets can be used to tune the three built-in entries without
-# editing the add-on source.  Names are matched after lower-casing and
-# removing separators, so both ``qun bai`` and ``qunbai`` work.
+# Scene presets can be used to tune the built-in entries without editing the
+# add-on source. Names are matched after lower-casing and removing separators.
 _BUILTIN_PRESET_ALIASES = {
     "DEFAULT": {"default", "默认", "moren"},
-    "SKIRT": {"skirt", "qunbai", "裙摆", "裙擺"},
-    "HAIR": {"hair", "toufa", "头发", "頭髮"},
-    "RIBBON": {"ribbon", "piaodai", "飘带", "飄帶"},
+    "HAIR": {"hair", "toufa", "头发", "頭髮", "长发", "長髮", "长发（自然垂落）"},
+    "HAIR_SHORT": {"hairshort", "bangs", "shorthair", "刘海", "短发", "刘海/短发", "刘海短发"},
+    "SKIRT": {"skirt", "qunbai", "裙摆", "裙擺", "裙摆（单层/百褶）"},
+    "SKIRT_LAYERED": {"skirtlayered", "layereddress", "多层蓬蓬裙", "蓬蓬裙", "多层裙"},
+    "RIBBON": {"ribbon", "piaodai", "飘带", "飄帶", "丝带", "飘带/丝带", "飘带丝带"},
+    "CAPE_SLEEVE": {"capesleeve", "cape", "sleeve", "披风", "广袖", "披风/广袖", "披风广袖"},
+    "TAIL_EAR": {"tailear", "tail", "ear", "尾巴", "兽耳", "尾巴/兽耳", "尾巴兽耳"},
+    "ACCESSORY": {"accessory", "charm", "pendant", "挂件", "金属饰品", "挂件/金属饰品", "挂件金属饰品"},
+    "SOFT_ELASTIC": {"softelastic", "jiggle", "elastic", "弹性软体", "软体"},
 }
 
 
@@ -657,14 +858,6 @@ def physics_collections():
     return root, bodies, colliders
 
 
-def _move_to_collection(obj, target):
-    if target.objects.get(obj.name) is None:
-        target.objects.link(obj)
-    for coll in list(obj.users_collection):
-        if coll != target:
-            coll.objects.unlink(obj)
-
-
 def _link_to_physics_root(obj):
     """Link a generated physics object directly to the world collection.
 
@@ -691,7 +884,8 @@ def _migrate_generated_physics_objects(armature_name=None):
     """
     root = bpy.data.collections.get(ROOT_COLLECTION) or _collection(ROOT_COLLECTION)
     kinds = BODY_PROXY_KINDS | {
-        "COLLIDER", "ANCHOR", "DRIVER", "CONSTRAINT", "LIMIT_TARGET"
+        "COLLIDER", "ANCHOR", "DRIVER", "CONSTRAINT", "LIMIT_TARGET",
+        "DISTANCE_LINK", "DISTANCE_CONSTRAINT", "DISTANCE_ANCHOR",
     }
     for obj in bpy.data.objects:
         kind = obj.get("rbs_kind")
@@ -708,6 +902,12 @@ def _migrate_generated_physics_objects(armature_name=None):
                 kind = "DRIVER"
             elif obj.name.startswith(CONSTRAINT_PREFIX) and obj.rigid_body_constraint is not None:
                 kind = "CONSTRAINT"
+            elif obj.name.startswith(DISTANCE_LINK_PREFIX) and obj.rigid_body is not None:
+                kind = "DISTANCE_LINK"
+            elif obj.name.startswith(DISTANCE_ANCHOR_PREFIX) and obj.rigid_body is not None:
+                kind = "DISTANCE_ANCHOR"
+            elif obj.name.startswith(DISTANCE_CONSTRAINT_PREFIX) and obj.rigid_body_constraint is not None:
+                kind = "DISTANCE_CONSTRAINT"
             else:
                 kind = None
         if kind not in kinds:
@@ -725,7 +925,7 @@ def _remove_constraint_rigid_bodies():
     """Non-physics helpers must not also be active collision bodies."""
     removed = 0
     for obj in list(bpy.data.objects):
-        if obj.get("rbs_kind") not in {"CONSTRAINT", "IK_SHAPE"} or obj.rigid_body is None:
+        if obj.get("rbs_kind") not in {"CONSTRAINT", "DISTANCE_CONSTRAINT", "IK_SHAPE"} or obj.rigid_body is None:
             continue
         _activate(obj)
         try:
@@ -758,7 +958,7 @@ def _remove_nonphysics_rigid_bodies():
         if obj.rigid_body is None:
             continue
         kind = obj.get("rbs_kind")
-        generated_helper = kind in {"CONSTRAINT", "DRIVER", "IK_SHAPE"}
+        generated_helper = kind in {"CONSTRAINT", "DISTANCE_CONSTRAINT", "DRIVER", "IK_SHAPE"}
         in_ik_controls = obj in ik_objects
         if generated_helper or in_ik_controls:
             candidates.append(obj)
@@ -829,17 +1029,6 @@ def _set_mask(rb, mask):
         rb.collision_collections[i] = bool(value)
 
 
-def _rigid_body_is_animated(obj):
-    """Read the *Animated* checkbox (``rigid_body.kinematic``) of one object.
-
-    Returns ``None`` for objects that are not rigid bodies at all.
-    """
-    rigid_body = getattr(obj, "rigid_body", None)
-    if rigid_body is None:
-        return None
-    return bool(getattr(rigid_body, "kinematic", False))
-
-
 def _set_rigid_body_animated(obj, animated):
     """Write the *Animated* checkbox, and report whether it actually changed."""
     rigid_body = getattr(obj, "rigid_body", None)
@@ -875,7 +1064,7 @@ def _normalize_rigid_body_animation(armature_name=None):
         if armature_name and obj.get("rbs_armature") != armature_name:
             continue
         kind = obj.get("rbs_kind")
-        if kind == "BODY":
+        if kind in {"BODY", "DISTANCE_LINK"}:
             if _set_rigid_body_animated(obj, False):
                 bodies_released += 1
             # The one-frame hand-off bookkeeping must go too, otherwise the
@@ -1305,36 +1494,6 @@ def _ensure_world():
     _configure_rigidbody_world_contact()
 
 
-def _prepare_initial_follow_states(scene):
-    """Migrate existing chains into the safe initial-frame follow state."""
-    current_frame = int(getattr(scene, "frame_current", 0))
-    for anchor in list(bpy.data.objects):
-        if (
-            anchor.get("rbs_kind") != "ANCHOR"
-            or not anchor.get("rbs_generated")
-            or not anchor.get("rbs_chain_id")
-        ):
-            continue
-        armature = bpy.data.objects.get(anchor.get("rbs_armature", ""))
-        pose_bone = (
-            armature.pose.bones.get(anchor.get("rbs_bone", ""))
-            if armature is not None and armature.type == "ARMATURE"
-            else None
-        )
-        if anchor.get("rbs_initial_follow_pending"):
-            continue
-        anchor["rbs_initial_follow_pending"] = True
-        anchor["rbs_initial_follow_frame"] = current_frame
-        anchor["rbs_sync_anchor_matrix"] = _flatten_matrix(anchor.matrix_world)
-        _FOLLOW_RELEASE_NAMES.add(anchor.name)
-        for obj in _chain_objects(armature.name if armature else "", str(anchor.get("rbs_chain_id", ""))):
-            if obj.get("rbs_kind") == "BODY" and obj.rigid_body is not None:
-                obj.rigid_body.kinematic = True
-                obj["rbs_initial_follow_pending"] = True
-                obj["rbs_initial_follow_frame"] = current_frame
-                _FOLLOW_RELEASE_NAMES.add(obj.name)
-
-
 def _rigid_body_cache_point_cache(scene=None):
     """Return the scene's rigid-body point cache, or None when absent."""
     scene = scene or _current_scene()
@@ -1562,6 +1721,12 @@ def _rbs_load_post(_dummy):
     if scene is None:
         return
     _invalidate_ui_cache()
+    try:
+        from .selection_sync import reset_selection_sync_state, register_selection_sync_msgbus
+        reset_selection_sync_state()
+        register_selection_sync_msgbus()
+    except (ImportError, AttributeError, RuntimeError):
+        pass
     # Always clear stale transient bake-to-frames UI flags saved by older builds.
     for scn in getattr(bpy.data, "scenes", ()):
         scn_settings = getattr(scn, "rbs_settings", None)
@@ -1873,7 +2038,7 @@ def _rebuild_follow_object_cache():
     _STATIC_IK_HELPER_NAMES.clear()
     _FOLLOW_RELEASE_NAMES.clear()
     for obj in bpy.data.objects:
-        if obj.get("rbs_kind") == "ANCHOR" and obj.get("rbs_follow_mode") == "DYNAMIC_ROOT":
+        if obj.get("rbs_kind") in {"ANCHOR", "DISTANCE_ANCHOR"} and obj.get("rbs_follow_mode") == "DYNAMIC_ROOT":
             _DYNAMIC_ROOT_ANCHOR_NAMES.add(obj.name)
         elif obj.get("rbs_kind") == "ROOT_FOLLOW":
             _ROOT_FOLLOW_TARGET_NAMES.add(obj.name)
@@ -1891,26 +2056,6 @@ def _chain_objects(armature_name, chain_id):
         and obj.get("rbs_chain_id") == chain_id
         and obj.get("rbs_kind") in CHAIN_OBJECT_KINDS
     ]
-
-
-def _detach_anchor_for_damped_follow(armature, pose_bone, anchor):
-    """Detach a root anchor from the bone graph and follow it imperatively.
-
-    Keeping a bone-parented anchor while the same root uses DAMPED_TRACK to a
-    dynamic child creates a dependency cycle. The anchor remains kinematic,
-    but its transform is updated from the evaluated pose in the depsgraph
-    handler, so the root damped-follow constraint can stay active.
-    """
-    if anchor is None or pose_bone is None:
-        return
-    world = anchor.matrix_world.copy()
-    bone_world = armature.matrix_world @ pose_bone.matrix
-    anchor.parent = None
-    anchor.matrix_world = world
-    follow_matrix = bone_world.inverted() @ world
-    anchor["rbs_follow_mode"] = "DYNAMIC_ROOT"
-    anchor["rbs_follow_bone"] = pose_bone.name
-    anchor["rbs_root_follow_matrix"] = _flatten_matrix(follow_matrix)
 
 
 def _update_dynamic_root_anchors(structural=True):
@@ -2077,122 +2222,6 @@ def _update_follow_transforms_for_bake(scene=None):
     _update_static_ik_helpers(scene, None, allow_during_bake=True)
 
 
-def _follow_target_matrix(obj):
-    """World matrix an imperatively-driven follower should have, or ``None``.
-
-    Mirrors the matrix math of ``_update_dynamic_root_anchors`` and
-    ``_update_static_ik_helpers``; those two move generated objects whose motion
-    depends only on animated bones, which is what makes it possible to sample the
-    motion up front as keyframes.
-    """
-    armature = bpy.data.objects.get(obj.get("rbs_armature", ""))
-    if armature is None or armature.type != "ARMATURE":
-        return None
-    follow_mode = obj.get("rbs_follow_mode")
-    if follow_mode == "DYNAMIC_ROOT":
-        bone_name = str(obj.get("rbs_follow_bone", "") or obj.get("rbs_bone", "") or "")
-        follow_matrix = _matrix_from_flat(obj.get("rbs_root_follow_matrix"))
-    elif follow_mode == "STATIC_IK":
-        bone_name = str(obj.get("rbs_bone", ""))
-        follow_matrix = _matrix_from_flat(obj.get("rbs_ik_follow_matrix"))
-    else:
-        return None
-    if follow_matrix is None:
-        return None
-    pose_bone = armature.pose.bones.get(bone_name) if bone_name else None
-    if pose_bone is not None:
-        base = armature.matrix_world @ pose_bone.matrix
-    else:
-        base = armature.matrix_world.copy()
-    return base @ follow_matrix
-
-
-def _bake_follow_key_targets():
-    """Generated followers whose motion the bake has to reproduce."""
-    return [
-        obj for obj in bpy.data.objects
-        if obj.get("rbs_generated")
-        and obj.get("rbs_armature")
-        and obj.get("rbs_follow_mode") in {"DYNAMIC_ROOT", "STATIC_IK"}
-    ]
-
-
-def _keyframe_follow_motion(scene, frame_start, frame_end):
-    """Sample the imperative follower motion into temporary keyframes.
-
-    **Not wired up.**  Measured on a 170-body character scene: sampling costs
-    about 1.1 s per frame because every frame needs a full scene evaluation,
-    while the actual bake needs 0.2 s per frame, so pre-keying to let Blender's
-    own bake job follow is roughly 12x more expensive than the bake itself.  The
-    bake therefore runs synchronously on the main thread instead, where the
-    imperative follow path (see ``_update_follow_transforms_for_bake``) is safe.
-    Kept as the starting point for a future plugin-owned keyframe bake.
-
-    Blender's own bake runs on a window-manager job thread and the add-on may not
-    write to the scene from there.  The root anchors and static IK helpers depend
-    only on animated bones, so their motion could be sampled here and then played
-    back by Blender's own animation system inside the bake.
-
-    Returns a restore record, or ``None`` when the selection cannot be keyed.
-    """
-    global _BAKE_FOLLOW_KEYS_ACTIVE
-    if scene is None or frame_end < frame_start:
-        return None
-    targets = _bake_follow_key_targets()
-    if not targets:
-        return []
-    for obj in targets:
-        # Generated followers never carry animation of their own; if one does,
-        # keying it would fight the user's data.
-        if obj.animation_data is not None:
-            return None
-    current_frame = int(getattr(scene, "frame_current", frame_start))
-    records = []
-    for obj in targets:
-        rotation_mode = obj.rotation_mode
-        channel = (
-            "rotation_quaternion" if rotation_mode == "QUATERNION" else "rotation_euler"
-        )
-        inserted = False
-        for frame in range(frame_start, frame_end + 1):
-            scene.frame_set(frame)
-            matrix = _follow_target_matrix(obj)
-            if matrix is None:
-                continue
-            obj.matrix_world = matrix
-            obj.keyframe_insert("location", frame=frame)
-            obj.keyframe_insert(channel, frame=frame)
-            inserted = True
-        if inserted:
-            records.append({"object": obj.name, "rotation_mode": rotation_mode})
-    scene.frame_set(current_frame)
-    _BAKE_FOLLOW_KEYS_ACTIVE = True
-    return records
-
-
-def _restore_follow_motion(records, scene=None):
-    """Drop the temporary keyframes and resume imperative following."""
-    global _BAKE_FOLLOW_KEYS_ACTIVE
-    for record in records or ():
-        obj = bpy.data.objects.get(record.get("object", ""))
-        if obj is None:
-            continue
-        try:
-            obj.animation_data_clear()
-        except (AttributeError, RuntimeError):
-            pass
-        try:
-            obj.rotation_mode = record.get("rotation_mode", obj.rotation_mode)
-        except (AttributeError, TypeError):
-            pass
-    _BAKE_FOLLOW_KEYS_ACTIVE = False
-    scene = scene or _current_scene()
-    if scene is not None:
-        _update_dynamic_root_anchors()
-        _update_root_follow_targets()
-        _update_static_ik_helpers(scene, None)
-
-
 def _migrate_root_damped_follow_targets():
     """Break legacy root BODY targets by inserting ROOT_FOLLOW helpers."""
     _root, body_collection, _colliders = physics_collections()
@@ -2303,6 +2332,11 @@ def _rbs_depsgraph_update_post(scene, _depsgraph):
     # _rigid_body_cache_is_baking for the crash this prevents.
     if _rigid_body_cache_is_baking(scene):
         return
+    try:
+        from .selection_sync import sync_selection_if_changed
+        sync_selection_if_changed(bpy.context)
+    except (ImportError, AttributeError, RuntimeError, TypeError, ReferenceError):
+        pass
     # A baked cache already contains the evaluated kinematic input. Skipping
     # anchor writes during preview prevents recursive depsgraph invalidation.
     if _rigid_body_cache_is_baked(scene):
@@ -2556,112 +2590,6 @@ def _make_body_proxy(
     return obj
 
 
-def _ensure_body_limit_distance_constraint(body, armature, bone_name, distance):
-    """Keep a BODY origin within ``distance`` of its source bone midpoint.
-
-    This uses Blender's object-level Limit Distance constraint rather than
-    linear limits on the inter-body rigid-body constraint.  The latter limits
-    the distance from a joint pivot and allows a long chain to drift as each
-    segment accumulates error.  The target is always the source bone at
-    ``head_tail=0.5`` and the midpoint setting is intentionally fixed.
-    """
-    if body is None or armature is None or not bone_name:
-        return None
-    constraints = [
-        item for item in body.constraints
-        if item.type == "LIMIT_DISTANCE"
-    ]
-    generated = next(
-        (
-            item for item in constraints
-            if item.name.startswith(BODY_LIMIT_DISTANCE_PREFIX)
-        ),
-        None,
-    )
-    constraint = generated or (constraints[0] if constraints else body.constraints.new("LIMIT_DISTANCE"))
-    constraint.name = f"{BODY_LIMIT_DISTANCE_PREFIX}{armature.name}_{bone_name}"
-    for duplicate in constraints:
-        if duplicate != constraint:
-            body.constraints.remove(duplicate)
-    # The visible armature receives RBS_SIMULATION constraints that are driven
-    # by this BODY. Targeting it directly would close a depsgraph feedback
-    # loop. The hidden reference keeps the same animated source pose while
-    # remaining independent from the rigid-body result.
-    constraint.target = _ensure_reference_armature(armature)
-    constraint.subtarget = str(bone_name)
-    constraint.head_tail = BODY_LIMIT_DISTANCE_HEAD_TAIL
-    constraint.distance = max(float(distance), 0.0)
-    constraint.limit_mode = "LIMITDIST_INSIDE"
-    constraint.owner_space = "WORLD"
-    constraint.target_space = "WORLD"
-    constraint.influence = 1.0
-    constraint.show_expanded = False
-    body["rbs_limit_distance"] = constraint.distance
-    body["rbs_limit_head_tail"] = BODY_LIMIT_DISTANCE_HEAD_TAIL
-    body["rbs_limit_target"] = constraint.target.name if constraint.target else ""
-    return constraint
-
-
-def _ensure_body_rigidbody_limit(body, armature, bone_name, distance, collection, chain_id=""):
-    """Add hard Bullet translation limits around an independent bone target."""
-    reference = _ensure_reference_armature(armature)
-    pose_bone = reference.pose.bones.get(bone_name)
-    if pose_bone is None or body is None or body.rigid_body is None:
-        return None
-    target = _make_limit_target_proxy(
-        armature, pose_bone, reference, collection, chain_id
-    )
-    if target is None:
-        return None
-    helper_name = f"{CONSTRAINT_PREFIX}LIMIT_{armature.name}_{bone_name}"
-    helper = next(
-        (
-            obj for obj in bpy.data.objects
-            if obj.get("rbs_generated")
-            and obj.get("rbs_kind") == "CONSTRAINT"
-            and obj.get("rbs_limit_constraint")
-            and obj.get("rbs_armature") == armature.name
-            and obj.get("rbs_bone") == bone_name
-        ),
-        None,
-    )
-    if helper is None:
-        helper = _make_constraint(
-            helper_name, target, body, body.matrix_world.translation,
-            collection, 0.0, 0.0, True,
-        )
-    else:
-        rigid_constraint = helper.rigid_body_constraint
-        rigid_constraint.object1 = target
-        rigid_constraint.object2 = body
-    con = helper.rigid_body_constraint
-    con.type = "GENERIC"
-    con.disable_collisions = True
-    con.use_limit_lin_x = True
-    con.use_limit_lin_y = True
-    con.use_limit_lin_z = True
-    requested_distance = max(float(distance), 0.0)
-    # Bullet's linear-limit solver keeps a small positional tolerance.  Leave
-    # an internal margin so the measured BODY-to-reference distance does not
-    # exceed the user-facing LIMIT_DISTANCE value.
-    hard_distance = max(requested_distance * 0.9, 1.0e-6) if requested_distance > 0.0 else 0.0
-    for axis in "xyz":
-        setattr(con, f"limit_lin_{axis}_lower", -hard_distance)
-        setattr(con, f"limit_lin_{axis}_upper", hard_distance)
-        setattr(con, f"use_limit_ang_{axis}", False)
-        setattr(con, f"use_spring_{axis}", False)
-        setattr(con, f"use_spring_ang_{axis}", False)
-    helper["rbs_generated"] = True
-    helper["rbs_kind"] = "CONSTRAINT"
-    helper["rbs_armature"] = armature.name
-    helper["rbs_bone"] = bone_name
-    helper["rbs_chain_id"] = chain_id
-    helper["rbs_limit_constraint"] = True
-    helper["rbs_limit_distance"] = requested_distance
-    helper["rbs_limit_solver_distance"] = hard_distance
-    return helper
-
-
 def _migrate_body_limit_distance_constraints(armature_name=None, distance=None):
     """Migrate old object-level limits to native MMD-style joints.
 
@@ -2736,48 +2664,6 @@ def _make_body_driver_targets(proxy, armature, pose_bone, full_length, collectio
         _set_display_visibility(target, False)
         targets.append(target)
     return targets[0], targets[1]
-
-
-def _make_limit_target_proxy(armature, pose_bone, reference, collection, chain_id=""):
-    """Create a hidden kinematic rigid body at a reference bone midpoint."""
-    ref_bone = reference.pose.bones.get(pose_bone.name) if reference else None
-    if ref_bone is None:
-        return None
-    head = reference.matrix_world @ ref_bone.head
-    tail = reference.matrix_world @ ref_bone.tail
-    midpoint = (head + tail) * 0.5
-    name = f"{LIMIT_TARGET_PREFIX}{armature.name}_{pose_bone.name}"
-    target = bpy.data.objects.get(name)
-    if target is not None:
-        if target.get("rbs_kind") != "LIMIT_TARGET":
-            target = None
-    if target is None:
-        target = bpy.data.objects.new(name, _make_box_mesh(name, 0.005, 0.01))
-        collection.objects.link(target)
-        _link_to_physics_root(target)
-    target.rotation_mode = "QUATERNION"
-    target.rotation_quaternion = _bone_world_rotation(reference, ref_bone)
-    target.location = midpoint
-    bpy.context.view_layer.update()
-    world_matrix = target.matrix_world.copy()
-    if target.rigid_body is None:
-        rb = _add_rigidbody(target, "PASSIVE")
-    else:
-        rb = target.rigid_body
-        rb.type = "PASSIVE"
-    target.matrix_world = world_matrix
-    _parent_to_pose_bone_preserve_world(target, reference, ref_bone, world_matrix)
-    rb.kinematic = True
-    _set_mask(rb, NO_BITS)
-    target["rbs_generated"] = True
-    target["rbs_kind"] = "LIMIT_TARGET"
-    target["rbs_armature"] = armature.name
-    target["rbs_reference_armature"] = reference.name
-    target["rbs_bone"] = pose_bone.name
-    if chain_id:
-        target["rbs_chain_id"] = chain_id
-    _set_display_visibility(target, False)
-    return target
 
 
 def _make_anchor(armature, root_bone, collection, initial_world_matrix=None):
@@ -2912,8 +2798,9 @@ def _make_constraint(
         setattr(con, f"use_spring_{axis}", True)
         setattr(con, f"spring_stiffness_{axis}", lin_stiff)
         setattr(con, f"spring_damping_{axis}", lin_damp)
+    use_ang_spring = a_stiff > 1e-6 or a_damp > 1e-6
     for axis in "xyz":
-        setattr(con, f"use_spring_ang_{axis}", True)
+        setattr(con, f"use_spring_ang_{axis}", use_ang_spring)
         setattr(con, f"spring_stiffness_ang_{axis}", a_stiff)
         setattr(con, f"spring_damping_ang_{axis}", a_damp)
     if max_distance is not None:
@@ -3251,6 +3138,41 @@ def _remove_chain_for_build(armature, chain, root_bone):
             if con.name.startswith(f"{PREFIX}SIMULATION") and getattr(con, "target", None) in candidate_set:
                 affected_bones.add(pb.name)
                 break
+    # Clean up any distance-limit groups whose endpoints or bones are being replaced.
+    stale_dist_ids = set()
+    candidate_names = {obj.name for obj in candidate_set}
+    for obj in bpy.data.objects:
+        if (
+            obj.get("rbs_generated")
+            and obj.get("rbs_armature") == armature.name
+            and obj.get("rbs_kind") == "DISTANCE_CONSTRAINT"
+            and obj.get("rbs_dist_role") == "SLIDER_LIMIT"
+        ):
+            did = str(obj.get("rbs_dist_id", "") or "")
+            if not did:
+                continue
+            ba = str(obj.get("rbs_bone_a", "") or "")
+            bb = str(obj.get("rbs_bone_b", "") or "")
+            ea = str(obj.get("rbs_endpoint_a", "") or "")
+            eb = str(obj.get("rbs_endpoint_b", "") or "")
+            rbcon = obj.rigid_body_constraint
+            if (
+                ba in affected_bones
+                or bb in affected_bones
+                or ea in candidate_names
+                or eb in candidate_names
+                or (rbcon and (rbcon.object1 in candidate_set or rbcon.object2 in candidate_set))
+            ):
+                stale_dist_ids.add(did)
+    if stale_dist_ids:
+        for obj in bpy.data.objects:
+            if (
+                obj.get("rbs_generated")
+                and obj.get("rbs_armature") == armature.name
+                and obj.get("rbs_kind") in DISTANCE_OBJECT_KINDS
+                and str(obj.get("rbs_dist_id", "") or "") in stale_dist_ids
+            ):
+                candidates.append(obj)
     for pb in armature.pose.bones:
         if pb.name not in affected_bones:
             continue
@@ -3409,6 +3331,28 @@ def _remove_selected_chain_generated(armature, bone_name):
             candidates.add(obj)
 
     affected = {bone_name}
+    # Remove any distance-limit groups referencing this bone.
+    stale_dist_ids = set()
+    for obj in bpy.data.objects:
+        if (
+            obj.get("rbs_generated")
+            and obj.get("rbs_armature") == armature.name
+            and obj.get("rbs_kind") == "DISTANCE_CONSTRAINT"
+            and obj.get("rbs_dist_role") == "SLIDER_LIMIT"
+        ):
+            if obj.get("rbs_bone_a") == bone_name or obj.get("rbs_bone_b") == bone_name:
+                did = str(obj.get("rbs_dist_id", "") or "")
+                if did:
+                    stale_dist_ids.add(did)
+    if stale_dist_ids:
+        for obj in bpy.data.objects:
+            if (
+                obj.get("rbs_generated")
+                and obj.get("rbs_armature") == armature.name
+                and obj.get("rbs_kind") in DISTANCE_OBJECT_KINDS
+                and str(obj.get("rbs_dist_id", "") or "") in stale_dist_ids
+            ):
+                candidates.add(obj)
     for pose_bone in armature.pose.bones:
         if pose_bone.name in affected:
             continue
@@ -3730,22 +3674,6 @@ def _pose_bone_depth(pose_bone):
     return depth
 
 
-def _is_ik_target_bone(pose_bone):
-    """Return True when a pose bone acts as a dedicated IK control bone."""
-    bone = getattr(pose_bone, "bone", None)
-    if bone is None:
-        return False
-    if bone.get("rbs_ik_generated"):
-        return True
-    name = bone.name.lower()
-    return (
-        name.endswith(".ik")
-        or name.endswith("_ik")
-        or name.startswith("ik_")
-        or name.startswith("ik.")
-    )
-
-
 def _is_pose_descendant(pose_bone, ancestor):
     """Return True when pose_bone sits below ancestor in the rig."""
     current = pose_bone.parent
@@ -3872,13 +3800,6 @@ def _selected_rotation_chain(armature, active_pose_bone):
     return chain
 
 
-def _iter_pose_parents(pose_bone):
-    current = pose_bone.parent
-    while current is not None:
-        yield current
-        current = current.parent
-
-
 def _make_ik_shape(armature, bone_name, size, collection):
     """Create a hidden rectangular prism used as an IK bone custom shape.
 
@@ -3917,14 +3838,24 @@ def _make_ik_shape(armature, bone_name, size, collection):
     return shape
 
 
+_CHAIN_PRESET_ITEMS_REF = []
+
+
 def _chain_preset_items(self, context):
     """Build the dropdown entries from built-ins plus scene-persisted presets."""
+    global _CHAIN_PRESET_ITEMS_REF
     context = context or getattr(bpy, "context", None)
     english_labels = {
         "DEFAULT": "Default",
-        "SKIRT": "Skirt",
-        "HAIR": "Hair",
-        "RIBBON": "Ribbon",
+        "HAIR": "Long Hair (Natural Drape)",
+        "HAIR_SHORT": "Bangs / Short Hair",
+        "SKIRT": "Skirt (Single / Pleated)",
+        "SKIRT_LAYERED": "Multi-Layer Dress",
+        "RIBBON": "Ribbon / Sash",
+        "CAPE_SLEEVE": "Cape / Wide Sleeve",
+        "TAIL_EAR": "Tail / Animal Ears",
+        "ACCESSORY": "Pendant / Metal Charm",
+        "SOFT_ELASTIC": "Soft Elastic / Jiggle",
     }
     items = [
         (
@@ -3938,6 +3869,17 @@ def _chain_preset_items(self, context):
         )
         for key, values in _BUILTIN_CHAIN_PRESETS.items()
     ]
+    items.append(
+        (
+            "CURRENT_SELECTION",
+            _ui_text(context, "当前选中", "Current Selection"),
+            _ui_text(
+                context,
+                "显示或重新读取当前选中骨骼链的参数",
+                "Show or reload parameters from currently selected bone chain(s)",
+            ),
+        )
+    )
     builtin_aliases = {
         alias
         for aliases in _BUILTIN_PRESET_ALIASES.values()
@@ -3959,7 +3901,8 @@ def _chain_preset_items(self, context):
                 _ui_text(context, "应用用户保存的刚体链参数", "Apply saved user rigid-body chain settings"),
             )
         )
-    return items
+    _CHAIN_PRESET_ITEMS_REF = items
+    return _CHAIN_PRESET_ITEMS_REF
 
 
 def _collider_shape_items(self, context):
@@ -3973,7 +3916,18 @@ def _collider_shape_items(self, context):
 
 def _apply_chain_preset(self, context):
     """Apply the selected built-in or scene-persisted chain preset."""
+    from .selection_sync import (
+        clear_mixed_fields,
+        is_syncing_selection_ui,
+        suspend_selection_sync_callbacks,
+        sync_selection_if_changed,
+    )
+    if is_syncing_selection_ui():
+        return
     key = self.chain_preset
+    if key == "CURRENT_SELECTION":
+        sync_selection_if_changed(context, force=True, chain_only=True)
+        return
     values = _BUILTIN_CHAIN_PRESETS.get(key)
     if values is not None:
         # User-tuned pinyin presets override the shipped values while the
@@ -3991,13 +3945,23 @@ def _apply_chain_preset(self, context):
             values = presets[index]
     if values is None:
         return
-    for field in _CHAIN_PRESET_FIELDS:
-        if hasattr(values, field):
-            value = getattr(values, field)
-        else:
-            value = values.get(field)
-        if value is not None:
-            setattr(self, field, value)
+    defaults = _BUILTIN_CHAIN_PRESETS["DEFAULT"]
+    prev_tail_guard = bool(getattr(self, "distance_limit_tail_guard", True))
+    clear_mixed_fields(_CHAIN_PRESET_FIELDS)
+    with suspend_selection_sync_callbacks():
+        for field in _CHAIN_PRESET_FIELDS:
+            _copy_preset_field(self, values, field, defaults[field])
+    if bool(getattr(self, "distance_limit_tail_guard", True)) != prev_tail_guard:
+        try:
+            from .gpu_solver import refresh_active_gpu_session
+            refresh_active_gpu_session(context)
+        except (ImportError, AttributeError, RuntimeError):
+            pass
+    try:
+        from .unity_livelink import on_livelink_slider_updated
+        on_livelink_slider_updated(self, context)
+    except (ImportError, AttributeError, RuntimeError):
+        pass
 
 
 def _selected_user_preset_index(settings):

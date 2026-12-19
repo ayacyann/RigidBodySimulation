@@ -111,7 +111,7 @@ def run_all_tests(addon_mod):
         # Double register must be idempotent
         addon_mod.register()
         assert hasattr(bpy.types.Scene, "rbs_settings"), "rbs_settings missing after register"
-        assert addon_mod.bl_info["version"] == (1, 2, 0), f"Unexpected version: {addon_mod.bl_info}"
+        assert addon_mod.bl_info["version"] == (2, 0, 0), f"Unexpected version: {addon_mod.bl_info}"
         assert addon_mod.bl_info["blender"] == (4, 2, 0), f"bl_info shadowed by core.py: {addon_mod.bl_info}"
         domain = reg._translation_domain()
         assert domain != "bl_ext", f"Translation domain collided with bl_ext: {domain}"

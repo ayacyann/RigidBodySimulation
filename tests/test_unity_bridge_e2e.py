@@ -167,7 +167,7 @@ def main():
 
         doc = json.loads(rbsb_path.read_text(encoding="utf-8"))
         assert doc["schemaVersion"] == "1.0.0"
-        assert doc["exporter"]["pluginVersion"] == "1.3.2"
+        assert doc["exporter"]["pluginVersion"] == "2.0.0"
         assert doc["space"]["alreadyConvertedToUnity"] is False
         assert doc["linkedModel"]["relativePath"] == "HeroRig.glb"
         assert doc["linkedModel"]["format"] == "GLTF"
@@ -195,6 +195,15 @@ def main():
 
         assert len(doc["joints"]) >= 2, f"Expected >=2 joints, got {len(doc['joints'])}"
         assert len(doc["boneDrivers"]) >= 2, f"Expected >=2 boneDrivers, got {len(doc['boneDrivers'])}"
+        bone_names_by_idx = {i: b["name"] for i, b in enumerate(doc["skeleton"]["bones"])}
+        root_drv = next(
+            (d for d in doc["boneDrivers"] if bone_names_by_idx.get(d["boneIndex"]) == "Hair_01"),
+            None,
+        )
+        assert root_drv is not None, "Expected DAMPED_TRACK_ONLY driver exported for chain root Hair_01"
+        assert root_drv["mode"] == "DAMPED_TRACK_ONLY", f"Unexpected Hair_01 driver mode: {root_drv['mode']}"
+        assert root_drv["dampedFollowBodyId"] >= 0, f"Invalid dampedFollowBodyId: {root_drv}"
+        assert root_drv["dampedFollowInfluence"] > 0.0, f"Expected positive dampedFollowInfluence: {root_drv}"
         assert len(doc["collisionIgnorePairs"]) >= 2, f"Expected >=2 ignore pairs, got {len(doc['collisionIgnorePairs'])}"
         assert all("a" in p and "b" in p for p in doc["collisionIgnorePairs"])
         assert doc["binaryPayload"]["enabled"] is True

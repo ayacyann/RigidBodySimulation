@@ -329,8 +329,20 @@ def compute_topology_hash(payload):
         )
         for j in payload.get("joints", [])
     ]
+    hash_obj = {"bones": bones, "chains": chains, "bodies": bodies, "colliders": colliders, "joints": joints}
+    dist_limits = (payload.get("auxiliaryConstraints") or {}).get("distanceLimits") or []
+    if dist_limits:
+        hash_obj["distanceLimits"] = [
+            (
+                int(d.get("bodyAId", -1)),
+                int(d.get("bodyBId", -1)),
+                round(float(d.get("maxDistance", 0.0)), 6),
+                round(float(d.get("minDistance", 0.0)), 6),
+            )
+            for d in dist_limits
+        ]
     raw = json.dumps(
-        {"bones": bones, "chains": chains, "bodies": bodies, "colliders": colliders, "joints": joints},
+        hash_obj,
         separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")
@@ -1306,7 +1318,7 @@ if bpy is not None:
         follow = max(0.0, min(1.0, float(cp["followStrength"]) if (mask & CHAIN_MASK_FOLLOW_STRENGTH) else float(ref.get("rbs_follow_strength", 0.5) if ref else 0.5)))
         stiff_ui = max(0.1, min(100.0, float(cp["springStiffnessUi"]) if (mask & CHAIN_MASK_SPRING_STIFFNESS) else float(ref.get("rbs_spring_stiffness_ui", 10.0) if ref else 10.0)))
         damp_ui = max(0.1, min(100.0, float(cp["springDampingUi"]) if (mask & CHAIN_MASK_SPRING_DAMPING) else float(ref.get("rbs_spring_damping_ui", 7.5) if ref else 7.5)))
-        ang_scale = max(0.05, min(5.0, float(cp["angularSpringScale"]) if (mask & CHAIN_MASK_ANGULAR_SPRING_SCALE) else float(ref.get("rbs_angular_spring_scale", 1.0) if ref else 1.0)))
+        ang_scale = max(0.0, min(5.0, float(cp["angularSpringScale"]) if (mask & CHAIN_MASK_ANGULAR_SPRING_SCALE) else float(ref.get("rbs_angular_spring_scale", 1.0) if ref else 1.0)))
         use_lim = bool(cp["useAngleLimit"]) if (mask & CHAIN_MASK_USE_ANGLE_LIMIT) else bool(ref.get("rbs_use_angle_limit", True) if ref else True)
         base_swing = max(0.0, float(cp["maxSwingRad"]) if (mask & CHAIN_MASK_MAX_SWING) else float(ref.get("rbs_base_swing_rad", math.radians(45.0)) if ref else math.radians(45.0)))
         base_twist = max(0.0, float(cp["maxTwistRad"]) if (mask & CHAIN_MASK_MAX_TWIST) else float(ref.get("rbs_base_twist_rad", math.radians(15.0)) if ref else math.radians(15.0)))
@@ -1366,9 +1378,11 @@ if bpy is not None:
                 ld = damp_ui * SPRING_PARAMETER_SCALE * (damp_factor if is_root else 1.0)
                 as_ = ls * ang_scale
                 ad = ld * ang_scale
+                use_ang_spring = as_ > 1e-6 or ad > 1e-6
                 for ax in "xyz":
                     setattr(con, f"spring_stiffness_{ax}", ls)
                     setattr(con, f"spring_damping_{ax}", ld)
+                    setattr(con, f"use_spring_ang_{ax}", use_ang_spring)
                     setattr(con, f"spring_stiffness_ang_{ax}", as_)
                     setattr(con, f"spring_damping_ang_{ax}", ad)
             if need_limit:
@@ -1379,7 +1393,14 @@ if bpy is not None:
                 for c in pb.constraints:
                     if c.type == "DAMPED_TRACK" and c.name.startswith(DAMPED_FOLLOW_PREFIX):
                         tgt = getattr(c, "target", None)
-                        if tgt is not None and str(tgt.get("rbs_chain_id", "")) == cid:
+                        if tgt is None:
+                            continue
+                        t_cid = str(tgt.get("rbs_chain_id", "") or "")
+                        if not t_cid:
+                            src_body = bpy.data.objects.get(str(tgt.get("rbs_source_body", "") or ""))
+                            if src_body is not None:
+                                t_cid = str(src_body.get("rbs_chain_id", "") or "")
+                        if t_cid == cid:
                             c.influence = follow
 
         if sync_settings and settings is not None:
@@ -1549,8 +1570,8 @@ if bpy is not None:
             _invalidate_ui_cache()
             if settings is not None and bool(getattr(settings, "gpu_preview_active", False)):
                 try:
-                    from .gpu_solver import on_gpu_xpbd_params_updated
-                    on_gpu_xpbd_params_updated(settings, context)
+                    from .gpu_solver import hot_reload_active_gpu_params
+                    hot_reload_active_gpu_params(context, armature=arm)
                 except Exception:
                     pass
             _tag_view3d_redraw()
@@ -1558,6 +1579,9 @@ if bpy is not None:
 
     def on_livelink_slider_updated(settings, context):
         """When Live Link is active with live-slider sync enabled, apply panel change to selected chains."""
+        from .selection_sync import get_mixed_fields, is_syncing_selection_ui
+        if is_syncing_selection_ui():
+            return
         if _SESSION is None or not _SESSION.is_running() or _SESSION.applying_remote:
             return
         if not bool(getattr(settings, "unity_ll_live_apply_sliders", True)):
@@ -1584,24 +1608,30 @@ if bpy is not None:
         if not cids:
             notify_livelink_dirty("PARAM")
             return
-        full_mask = (
-            CHAIN_MASK_MASS
-            | CHAIN_MASK_LINEAR_DAMPING
-            | CHAIN_MASK_ANGULAR_DAMPING
-            | CHAIN_MASK_FOLLOW_STRENGTH
-            | CHAIN_MASK_SPRING_STIFFNESS
-            | CHAIN_MASK_SPRING_DAMPING
-            | CHAIN_MASK_ANGULAR_SPRING_SCALE
-            | CHAIN_MASK_USE_ANGLE_LIMIT
-            | CHAIN_MASK_MAX_SWING
-            | CHAIN_MASK_MAX_TWIST
-            | CHAIN_MASK_COLLISION_MASK
-        )
+        mixed = get_mixed_fields()
+        mask = 0
+        for field, bit in (
+            ("mass", CHAIN_MASK_MASS),
+            ("linear_damping", CHAIN_MASK_LINEAR_DAMPING),
+            ("angular_damping", CHAIN_MASK_ANGULAR_DAMPING),
+            ("follow_strength", CHAIN_MASK_FOLLOW_STRENGTH),
+            ("spring_stiffness", CHAIN_MASK_SPRING_STIFFNESS),
+            ("spring_damping", CHAIN_MASK_SPRING_DAMPING),
+            ("angular_spring_scale", CHAIN_MASK_ANGULAR_SPRING_SCALE),
+            ("use_angle_limit", CHAIN_MASK_USE_ANGLE_LIMIT),
+            ("max_swing_angle", CHAIN_MASK_MAX_SWING),
+            ("max_twist_angle", CHAIN_MASK_MAX_TWIST),
+            ("chain_collision_layers", CHAIN_MASK_COLLISION_MASK),
+        ):
+            if field not in mixed:
+                mask |= bit
+        if mask == 0:
+            return
         col_mask = bits_to_collision_mask(settings.chain_collision_layers, _MAX_COLLISION_BITS)
         for cid in cids:
             _apply_chain_patch_blender(arm, settings, {
                 "chainId": cid,
-                "mask": full_mask,
+                "mask": mask,
                 "mass": float(settings.mass),
                 "linearDamping": float(settings.linear_damping),
                 "angularDamping": float(settings.angular_damping),

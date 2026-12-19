@@ -35,6 +35,7 @@ JOINT_ANG_LIMIT = 2
 JOINT_LIN_SPRING = 4
 JOINT_ANG_SPRING = 8
 JOINT_IS_ROOT = 16
+JOINT_DIST_LIMIT = 32
 
 GPU_QUALITY_PRESETS = {
     "PERFORMANCE": {
@@ -367,6 +368,67 @@ class XpbdProblemData:
     joints: np.ndarray            # (max(joint_count,1) * 7, 4) float32
     joint_batches: list = field(default_factory=list)  # [(color, offset, count)]
     gravity: tuple = (0.0, 0.0, -9.81)
+    dist_batch_start: int = 0
+    body_ignore: np.ndarray = field(default_factory=lambda: np.zeros((1, 4), dtype=np.float32))
+    has_body_collisions: bool = False
+
+
+def _closest_pts_seg_seg_np(p1, q1, p2, q2):
+    """Exact symmetric segment-segment closest points (parallel-safe, matches GLSL)."""
+    d1 = q1 - p1
+    d2 = q2 - p2
+    r = p1 - p2
+    a = float(np.dot(d1, d1))
+    e = float(np.dot(d2, d2))
+    f = float(np.dot(d2, r))
+    if a <= 1e-10 and e <= 1e-10:
+        return p1.copy(), p2.copy()
+    if a <= 1e-10:
+        s = 0.0
+        t = max(0.0, min(1.0, f / e))
+    else:
+        c = float(np.dot(d1, r))
+        if e <= 1e-10:
+            t = 0.0
+            s = max(0.0, min(1.0, -c / a))
+        else:
+            b = float(np.dot(d1, d2))
+            denom = a * e - b * b
+            if denom <= 1e-5 * a * e:
+                s0 = max(0.0, min(1.0, float(np.dot(p2 - p1, d1)) / a))
+                s1 = max(0.0, min(1.0, float(np.dot(q2 - p1, d1)) / a))
+                s = 0.5 * (s0 + s1)
+                t = max(0.0, min(1.0, (b * s + f) / e))
+                s = max(0.0, min(1.0, (b * t - c) / a))
+            else:
+                s = max(0.0, min(1.0, (b * f - c * e) / denom))
+                t = (b * s + f) / e
+                if t < 0.0:
+                    t = 0.0
+                    s = max(0.0, min(1.0, -c / a))
+                elif t > 1.0:
+                    t = 1.0
+                    s = max(0.0, min(1.0, (b - c) / a))
+    return p1 + d1 * s, p2 + d2 * t
+
+
+def _unpack_body_ignore_csr(body_ignore, body_count):
+    """Unpack flat CSR ``(offset, count, 0, 0)`` vec4 array into Python frozensets."""
+    nb = max(int(body_count), 0)
+    if body_ignore is None or len(body_ignore) < nb:
+        return [frozenset() for _ in range(nb)]
+    arr = np.asarray(body_ignore, dtype=np.float32).reshape((-1, 4))
+    out = []
+    n_tot = arr.shape[0]
+    for i in range(nb):
+        off = int(arr[i, 0] + 0.5)
+        cnt = int(arr[i, 1] + 0.5)
+        if cnt <= 0 or off < nb or off >= n_tot:
+            out.append(frozenset())
+            continue
+        end = min(off + cnt, n_tot)
+        out.append(frozenset(int(arr[k, 0] + 0.5) for k in range(off, end)))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +448,9 @@ class NumpyXpbdSolver:
         self.cols = problem.colliders.reshape((max(problem.collider_count, 1), 6, 4)).copy()
         self.joints = problem.joints.reshape((max(problem.joint_count, 1), 7, 4)).copy()
         self.batches = list(problem.joint_batches)
+        self.dist_batch_start = max(0, min(int(getattr(problem, "dist_batch_start", len(self.batches))), len(self.batches)))
+        self.ignore_sets = _unpack_body_ignore_csr(getattr(problem, "body_ignore", None), problem.body_count)
+        self.has_body_collisions = bool(getattr(problem, "has_body_collisions", False))
         self.gravity = np.array(problem.gravity, dtype=np.float32)
 
     def update_kinematics(self, kin_target_vec4, colliders_vec4=None):
@@ -399,10 +464,16 @@ class NumpyXpbdSolver:
     def read_state(self):
         return self.state.reshape((-1, 4)).copy()
 
-    def update_static_and_joints(self, body_static_vec4, joints_vec4, joint_batches):
+    def update_static_and_joints(self, body_static_vec4, joints_vec4, joint_batches, dist_batch_start=None, has_body_collisions=None):
         self.static[:] = body_static_vec4.reshape((self.p.body_count, 4, 4))
         self.joints[:] = joints_vec4.reshape((max(self.p.joint_count, 1), 7, 4))
         self.batches = list(joint_batches)
+        if dist_batch_start is not None:
+            self.dist_batch_start = max(0, min(int(dist_batch_start), len(self.batches)))
+        else:
+            self.dist_batch_start = min(self.dist_batch_start, len(self.batches))
+        if has_body_collisions is not None:
+            self.has_body_collisions = bool(has_body_collisions)
 
     def step(
         self,
@@ -419,6 +490,7 @@ class NumpyXpbdSolver:
         max_lin=25.0,
         max_ang=40.0,
         static_fric_ratio=1.25,
+        body_collisions=True,
     ):
         steps = max(int(substeps), 1)
         iters = max(int(constraint_iters), 1)
@@ -469,10 +541,11 @@ class NumpyXpbdSolver:
                 self.state[i, 5, :3] = w
 
             lambdas = np.zeros((max(n_j, 1), 4), dtype=np.float32)
+            chain_batches = self.batches[: self.dist_batch_start]
+            dist_batches = self.batches[self.dist_batch_start :]
 
-            for _it in range(iters):
-                # Joints (color batched)
-                for _c, off, cnt in self.batches:
+            def _solve_joint_batches_np(batch_list, post_contact):
+                for _c, off, cnt in batch_list:
                     for j_idx in range(off, off + cnt):
                         j = self.joints[j_idx]
                         ia = int(j[0, 0] + 0.5)
@@ -597,9 +670,71 @@ class NumpyXpbdSolver:
                                         if imb > 0:
                                             qb = _q_apply_ang(qb, -_apply_inv_i(qb, iib, imp))
 
+                        if flags & JOINT_DIST_LIMIT:
+                            s_a = 1.0
+                            s_b = 1.0
+                            if post_contact:
+                                ca = float(acc_n[ia, 3])
+                                cb = float(acc_n[ib, 3])
+                                if ca > 1e-6 and cb <= 1e-6:
+                                    s_a = 0.15
+                                elif cb > 1e-6 and ca <= 1e-6:
+                                    s_b = 0.15
+                            eff_ima = ima * s_a
+                            eff_imb = imb * s_b
+                            eff_iia = iia * s_a
+                            eff_iib = iib * s_b
+                            ra = _q_rot(qa, j[1, :3])
+                            rb = _q_rot(qb, j[2, :3])
+                            d = (pa + ra) - (pb + rb)
+                            dist = float(np.linalg.norm(d))
+                            max_dist = max(float(j[5, 0]), 0.0)
+                            min_dist = min(max(float(j[6, 0]), 0.0), max_dist)
+                            if dist > max_dist and dist > 1e-7:
+                                excess = dist - max_dist
+                                nd = d / dist
+                                rxna, rxnb = np.cross(ra, nd), np.cross(rb, nd)
+                                wa = (eff_ima + float(np.dot(rxna, _apply_inv_i(qa, eff_iia, rxna)))) if ima > 0 else 0.0
+                                wb = (eff_imb + float(np.dot(rxnb, _apply_inv_i(qb, eff_iib, rxnb)))) if imb > 0 else 0.0
+                                at = (max(float(j[1, 3]), 0.0) / stiff_s) * inv_dt_sq
+                                den = wa + wb + at
+                                if den > 1e-12:
+                                    dl = (-excess - at * float(lambdas[j_idx, 1])) / den
+                                    new_lam = min(float(lambdas[j_idx, 1]) + dl, 0.0)
+                                    dl = new_lam - float(lambdas[j_idx, 1])
+                                    lambdas[j_idx, 1] = new_lam
+                                    imp = nd * dl
+                                    if ima > 0:
+                                        pa += imp * eff_ima
+                                        qa = _q_apply_ang(qa, _apply_inv_i(qa, eff_iia, np.cross(ra, imp)))
+                                    if imb > 0:
+                                        pb -= imp * eff_imb
+                                        qb = _q_apply_ang(qb, -_apply_inv_i(qb, eff_iib, np.cross(rb, imp)))
+                            elif min_dist > 1e-6 and dist < min_dist:
+                                deficit = min_dist - dist
+                                nd = (d / dist) if dist > 1e-7 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
+                                rxna, rxnb = np.cross(ra, nd), np.cross(rb, nd)
+                                wa = (eff_ima + float(np.dot(rxna, _apply_inv_i(qa, eff_iia, rxna)))) if ima > 0 else 0.0
+                                wb = (eff_imb + float(np.dot(rxnb, _apply_inv_i(qb, eff_iib, rxnb)))) if imb > 0 else 0.0
+                                at = (max(float(j[1, 3]), 0.0) / stiff_s) * inv_dt_sq
+                                den = wa + wb + at
+                                if den > 1e-12:
+                                    dl = (deficit - at * float(lambdas[j_idx, 2])) / den
+                                    new_lam = max(float(lambdas[j_idx, 2]) + dl, 0.0)
+                                    dl = new_lam - float(lambdas[j_idx, 2])
+                                    lambdas[j_idx, 2] = new_lam
+                                    imp = nd * dl
+                                    if ima > 0:
+                                        pa += imp * eff_ima
+                                        qa = _q_apply_ang(qa, _apply_inv_i(qa, eff_iia, np.cross(ra, imp)))
+                                    if imb > 0:
+                                        pb -= imp * eff_imb
+                                        qb = _q_apply_ang(qb, -_apply_inv_i(qb, eff_iib, np.cross(rb, imp)))
+
                         self.state[ia, 0, :3], self.state[ia, 1] = pa, qa
                         self.state[ib, 0, :3], self.state[ib, 1] = pb, qb
 
+            def _solve_contacts_np():
                 # Static / bone colliders + optional ground Z plane (Blender Z-up!)
                 for i in range(n_b):
                     inv_m = float(self.state[i, 0, 3])
@@ -613,7 +748,6 @@ class NumpyXpbdSolver:
                     ta = int(self.static[i, 2, 0] + 0.5)
                     cmask = int(self.static[i, 2, 2] + 0.5)
                     fa = float(self.static[i, 3, 0])
-                    ra_rest = float(self.static[i, 3, 1])
 
                     if ground_enabled:
                         r_eff = (float(spa[0]) + ma) if ta == SHAPE_SPHERE else (float(np.linalg.norm(spa[:3])) + ma)
@@ -671,7 +805,6 @@ class NumpyXpbdSolver:
                                 w = inv_m + float(np.dot(rxn, _apply_inv_i(qa, iia, rxn)))
                                 if w > 1e-12:
                                     raw_d = float(depth)
-                                    # Keep shallow contact crisp (<= 2 mm) and gently separate deep initial overlap
                                     eff_depth = raw_d if raw_d <= 0.002 else (0.002 + min((raw_d - 0.002) * 0.25, 0.003))
                                     dl = eff_depth / w
                                     imp = n * dl
@@ -679,7 +812,6 @@ class NumpyXpbdSolver:
                                     dth = _apply_inv_i(qa, iia, np.cross(r_arm, imp))
                                     pa += dp
                                     qa = _q_apply_ang(qa, dth)
-                                    # XPBD split-impulse: separate deep static overlap pushout without injecting fake launch velocity
                                     if eff_depth > 0.0015:
                                         split_frac = min((eff_depth - 0.0015) / eff_depth, 0.90)
                                         self.state[i, 2, :3] += dp * split_frac
@@ -692,6 +824,128 @@ class NumpyXpbdSolver:
                                     acc_arm[i] += r_arm * dl
 
                     self.state[i, 0, :3], self.state[i, 1] = pa, qa
+
+            def _solve_body_contacts_np():
+                # 2-pass race-free Jacobi body-vs-body capsule collision (matches GLSL exactly).
+                snap_p = self.state[:, 0, :3].copy()
+                snap_q = self.state[:, 1, :].copy()
+                snap_im = self.state[:, 0, 3].copy()
+                dp_acc = np.zeros((n_b, 3), dtype=np.float32)
+                dth_acc = np.zeros((n_b, 3), dtype=np.float32)
+                hit_cnt = np.zeros(n_b, dtype=np.float32)
+                max_eff = np.zeros(n_b, dtype=np.float32)
+                y_local = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+                for i in range(n_b):
+                    ima = float(snap_im[i])
+                    if ima <= 0.0:
+                        continue
+                    la_mask = int(self.static[i, 2, 1] + 0.5)
+                    ca_mask = int(self.static[i, 2, 2] + 0.5)
+                    if la_mask == 0 or ca_mask == 0:
+                        continue
+                    pa = snap_p[i]
+                    qa = snap_q[i]
+                    iia = self.static[i, 0, :3]
+                    ma = float(self.static[i, 0, 3])
+                    spa = self.static[i, 1]
+                    ta = int(self.static[i, 2, 0] + 0.5)
+                    chain_a = int(round(float(spa[3])))
+                    ra = (min(float(spa[0]), float(spa[2])) + ma) if ta == SHAPE_BOX else (float(spa[0]) + ma)
+                    hha = 0.0 if ta == SHAPE_SPHERE else (float(spa[1]) if ta == SHAPE_CAPSULE else max(float(spa[1]) + ma - ra, 0.0))
+                    axa = _q_rot(qa, y_local) * hha
+                    p1, q1 = pa - axa, pa + axa
+                    ign_i = self.ignore_sets[i] if i < len(self.ignore_sets) else frozenset()
+
+                    for j in range(n_b):
+                        if j == i:
+                            continue
+                        imb = float(snap_im[j])
+                        if imb <= 0.0:
+                            continue
+                        spb = self.static[j, 1]
+                        chain_b = int(round(float(spb[3])))
+                        if chain_a >= 0 and chain_a == chain_b:
+                            continue
+                        lb_mask = int(self.static[j, 2, 1] + 0.5)
+                        cb_mask = int(self.static[j, 2, 2] + 0.5)
+                        if (la_mask & cb_mask) == 0 or (lb_mask & ca_mask) == 0:
+                            continue
+                        mb = float(self.static[j, 0, 3])
+                        tb = int(self.static[j, 2, 0] + 0.5)
+                        rb = (min(float(spb[0]), float(spb[2])) + mb) if tb == SHAPE_BOX else (float(spb[0]) + mb)
+                        hhb = 0.0 if tb == SHAPE_SPHERE else (float(spb[1]) if tb == SHAPE_CAPSULE else max(float(spb[1]) + mb - rb, 0.0))
+                        bound = ra + hha + rb + hhb
+                        dc = pa - snap_p[j]
+                        if float(np.dot(dc, dc)) >= bound * bound:
+                            continue
+                        if j in ign_i:
+                            continue
+                        pb = snap_p[j]
+                        qb = snap_q[j]
+                        iib = self.static[j, 0, :3]
+                        axb = _q_rot(qb, y_local) * hhb
+                        c1, c2 = _closest_pts_seg_seg_np(p1, q1, pb - axb, pb + axb)
+                        d_vec = c1 - c2
+                        rs = ra + rb
+                        d2 = float(np.dot(d_vec, d_vec))
+                        if d2 >= rs * rs:
+                            continue
+                        dist = math.sqrt(max(d2, 0.0))
+                        if dist > 1e-6:
+                            n = (d_vec / dist).astype(np.float32)
+                        else:
+                            n = np.array([1.0 if i < j else -1.0, 0.0, 0.0], dtype=np.float32)
+                        depth = rs - dist
+                        pt_a = c1 - n * ra
+                        pt_b = c2 + n * rb
+                        r_a = pt_a - pa
+                        r_b = pt_b - pb
+                        rxn_a = np.cross(r_a, n)
+                        rxn_b = np.cross(r_b, n)
+                        w_a = ima + float(np.dot(rxn_a, _apply_inv_i(qa, iia, rxn_a)))
+                        w_b = imb + float(np.dot(rxn_b, _apply_inv_i(qb, iib, rxn_b)))
+                        w_sum = w_a + w_b
+                        if w_sum > 1e-12:
+                            eff_d = depth if depth <= 0.002 else (0.002 + min((depth - 0.002) * 0.35, 0.006))
+                            imp = n * (eff_d / w_sum)
+                            dp_acc[i] += imp * ima
+                            dth_acc[i] += _apply_inv_i(qa, iia, np.cross(r_a, imp))
+                            hit_cnt[i] += 1.0
+                            if eff_d > max_eff[i]:
+                                max_eff[i] = eff_d
+
+                for i in range(n_b):
+                    hc = float(hit_cnt[i])
+                    if hc <= 0.5:
+                        continue
+                    scale = 0.90 if hc <= 1.5 else min(1.0, 1.15 / hc)
+                    dp = dp_acc[i] * scale
+                    dth = dth_acc[i] * scale
+                    self.state[i, 0, :3] += dp
+                    self.state[i, 1] = _q_apply_ang(self.state[i, 1], dth)
+                    me = float(max_eff[i])
+                    if me > 0.0015:
+                        split_frac = min((me - 0.0015) / me, 0.85)
+                        self.state[i, 2, :3] += dp * split_frac
+                        self.state[i, 3] = _q_apply_ang(self.state[i, 3], dth * split_frac)
+
+            for _it in range(iters):
+                _solve_joint_batches_np(chain_batches, False)
+                _solve_joint_batches_np(dist_batches, False)
+                _solve_contacts_np()
+                if body_collisions and self.has_body_collisions:
+                    _solve_body_contacts_np()
+
+            if dist_batches:
+                # Contact-aware post-contact projection pulls free neighbor bones instead of pushing colliding bones into the leg.
+                _solve_joint_batches_np(dist_batches, True)
+                _solve_joint_batches_np(chain_batches, False)
+                _solve_contacts_np()
+                _solve_joint_batches_np(dist_batches, True)
+                if body_collisions and self.has_body_collisions:
+                    _solve_body_contacts_np()
+                _solve_contacts_np()
 
             # Velocity recovery + friction + exponential damping
             for i in range(n_b):
@@ -740,9 +994,9 @@ class NumpyXpbdSolver:
                 self.state[i, 4, :3] = v
                 self.state[i, 5, :3] = w
 
-            # Joint relative velocity damping
-            if joint_damping and n_j > 0:
-                for _c, off, cnt in self.batches:
+            # Joint relative velocity damping (distance-limit rows have zero damping so skip dist_batches)
+            if joint_damping and chain_batches:
+                for _c, off, cnt in chain_batches:
                     for j_idx in range(off, off + cnt):
                         j = self.joints[j_idx]
                         ld = max(0.0, min(float(j[5, 3]) * damp_s, 1.0))
@@ -1069,6 +1323,63 @@ void main() {
         }
     }
 
+    // 5. Unilateral Euclidean max-distance limit (two-bone anti-split)
+    if ((flags & 32) != 0) {
+        float sA = 1.0;
+        float sB = 1.0;
+        if (u_postContact != 0) {
+            float ca = imageLoad(u_contactAccum, tc(ia, 0, 3)).w;
+            float cb = imageLoad(u_contactAccum, tc(ib, 0, 3)).w;
+            if (ca > 1e-6 && cb <= 1e-6) sA = 0.15;
+            else if (cb > 1e-6 && ca <= 1e-6) sB = 0.15;
+        }
+        float effIma = ima * sA;
+        float effImb = imb * sB;
+        vec3 effIia = iia * sA;
+        vec3 effIib = iib * sB;
+        vec3 ra = qRot(qa, j1.xyz);
+        vec3 rb = qRot(qb, j2.xyz);
+        vec3 d = (pa + ra) - (pb + rb);
+        float dist = length(d);
+        float maxDist = max(j5.x, 0.0);
+        float minDist = min(max(j6.x, 0.0), maxDist);
+        if (dist > maxDist && dist > 1e-7) {
+            float excess = dist - maxDist;
+            vec3 nd = d / dist;
+            vec3 rxna = cross(ra, nd); vec3 rxnb = cross(rb, nd);
+            float wa = ima > 0.0 ? (effIma + dot(rxna, applyInvI(qa, effIia, rxna))) : 0.0;
+            float wb = imb > 0.0 ? (effImb + dot(rxnb, applyInvI(qb, effIib, rxnb))) : 0.0;
+            float at = (max(j1.w, 0.0) / stiffS) * invDtSq;
+            float den = wa + wb + at;
+            if (den > 1e-12) {
+                float dl = (-excess - at * lam.y) / den;
+                float newLam = min(lam.y + dl, 0.0);
+                dl = newLam - lam.y;
+                lam.y = newLam;
+                vec3 imp = nd * dl;
+                if (ima > 0.0) { pa += imp * effIma; qa = qApplyAng(qa, applyInvI(qa, effIia, cross(ra, imp))); }
+                if (imb > 0.0) { pb -= imp * effImb; qb = qApplyAng(qb, -applyInvI(qb, effIib, cross(rb, imp))); }
+            }
+        } else if (minDist > 1e-6 && dist < minDist) {
+            float deficit = minDist - dist;
+            vec3 nd = (dist > 1e-7) ? (d / dist) : vec3(1.0, 0.0, 0.0);
+            vec3 rxna = cross(ra, nd); vec3 rxnb = cross(rb, nd);
+            float wa = ima > 0.0 ? (effIma + dot(rxna, applyInvI(qa, effIia, rxna))) : 0.0;
+            float wb = imb > 0.0 ? (effImb + dot(rxnb, applyInvI(qb, effIib, rxnb))) : 0.0;
+            float at = (max(j1.w, 0.0) / stiffS) * invDtSq;
+            float den = wa + wb + at;
+            if (den > 1e-12) {
+                float dl = (deficit - at * lam.z) / den;
+                float newLam = max(lam.z + dl, 0.0);
+                dl = newLam - lam.z;
+                lam.z = newLam;
+                vec3 imp = nd * dl;
+                if (ima > 0.0) { pa += imp * effIma; qa = qApplyAng(qa, applyInvI(qa, effIia, cross(ra, imp))); }
+                if (imb > 0.0) { pb -= imp * effImb; qb = qApplyAng(qb, -applyInvI(qb, effIib, cross(rb, imp))); }
+            }
+        }
+    }
+
     imageStore(u_bodyState, tc(ia, 0, 6), vec4(pa, ima));
     imageStore(u_bodyState, tc(ia, 1, 6), qa);
     imageStore(u_bodyState, tc(ib, 0, 6), vec4(pb, imb));
@@ -1296,6 +1607,185 @@ void main() {
     imageStore(u_contactAccum, tc(i, 0, 3), accN);
     imageStore(u_contactAccum, tc(i, 1, 3), accSV);
     imageStore(u_contactAccum, tc(i, 2, 3), accArm);
+}
+"""
+
+_GLSL_SOLVE_BODY_CONTACTS = _GLSL_COMMON + """
+void closestPtsSegSeg(vec3 p1, vec3 q1, vec3 p2, vec3 q2, out vec3 c1, out vec3 c2) {
+    vec3 d1 = q1 - p1;
+    vec3 d2 = q2 - p2;
+    vec3 r = p1 - p2;
+    float a = dot(d1, d1);
+    float e = dot(d2, d2);
+    float f = dot(d2, r);
+    float s = 0.0;
+    float t = 0.0;
+    if (a <= 1e-10 && e <= 1e-10) {
+        c1 = p1; c2 = p2; return;
+    }
+    if (a <= 1e-10) {
+        s = 0.0;
+        t = clamp(f / e, 0.0, 1.0);
+    } else {
+        float c = dot(d1, r);
+        if (e <= 1e-10) {
+            t = 0.0;
+            s = clamp(-c / a, 0.0, 1.0);
+        } else {
+            float b = dot(d1, d2);
+            float denom = a * e - b * b;
+            if (denom <= 1e-5 * a * e) {
+                float s0 = clamp(dot(p2 - p1, d1) / a, 0.0, 1.0);
+                float s1 = clamp(dot(q2 - p1, d1) / a, 0.0, 1.0);
+                s = 0.5 * (s0 + s1);
+                t = clamp((b * s + f) / e, 0.0, 1.0);
+                s = clamp((b * t - c) / a, 0.0, 1.0);
+            } else {
+                s = clamp((b * f - c * e) / denom, 0.0, 1.0);
+                t = (b * s + f) / e;
+                if (t < 0.0) {
+                    t = 0.0;
+                    s = clamp(-c / a, 0.0, 1.0);
+                } else if (t > 1.0) {
+                    t = 1.0;
+                    s = clamp((b - c) / a, 0.0, 1.0);
+                }
+            }
+        }
+    }
+    c1 = p1 + d1 * s;
+    c2 = p2 + d2 * t;
+}
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= u_count) return;
+    vec4 pma = imageLoad(u_bodyState, tc(i, 0, 6));
+    float ima = pma.w;
+    vec4 s2a = imageLoad(u_bodyStatic, tc(i, 2, 4));
+    uint layerA = uint(max(s2a.y, 0.0) + 0.5);
+    uint colA = uint(max(s2a.z, 0.0) + 0.5);
+    if (ima <= 0.0 || layerA == 0u || colA == 0u) {
+        imageStore(u_bodyDelta, tc(i, 0, 2), vec4(0.0));
+        imageStore(u_bodyDelta, tc(i, 1, 2), vec4(0.0));
+        return;
+    }
+
+    vec3 pa = pma.xyz;
+    vec4 qa = imageLoad(u_bodyState, tc(i, 1, 6));
+    vec4 s0a = imageLoad(u_bodyStatic, tc(i, 0, 4));
+    vec4 spa = imageLoad(u_bodyStatic, tc(i, 1, 4));
+    vec3 iiA = s0a.xyz;
+    float ma = s0a.w;
+    int ta = int(s2a.x + 0.5);
+    int chainA = int(round(spa.w));
+    float rA = (ta == 0) ? (min(spa.x, spa.z) + ma) : (spa.x + ma);
+    float hhA = (ta == 2) ? 0.0 : ((ta == 1) ? spa.y : max(spa.y + ma - rA, 0.0));
+    vec3 axA = qRot(qa, vec3(0.0, 1.0, 0.0)) * hhA;
+    vec3 p1 = pa - axA;
+    vec3 q1 = pa + axA;
+
+    vec4 ignMeta = imageLoad(u_bodyIgnore, tc(i, 0, 1));
+    int ignOff = int(ignMeta.x + 0.5);
+    int ignCnt = int(ignMeta.y + 0.5);
+
+    vec3 sumDp = vec3(0.0);
+    vec3 sumDth = vec3(0.0);
+    float hitCount = 0.0;
+    float maxEff = 0.0;
+
+    for (int j = 0; j < u_count; ++j) {
+        if (j == i) continue;
+        vec4 pmb = imageLoad(u_bodyState, tc(j, 0, 6));
+        float imb = pmb.w;
+        if (imb <= 0.0) continue;
+        vec4 spb = imageLoad(u_bodyStatic, tc(j, 1, 4));
+        int chainB = int(round(spb.w));
+        if (chainA >= 0 && chainA == chainB) continue;
+        vec4 s2b = imageLoad(u_bodyStatic, tc(j, 2, 4));
+        uint layerB = uint(max(s2b.y, 0.0) + 0.5);
+        uint colB = uint(max(s2b.z, 0.0) + 0.5);
+        if ((layerA & colB) == 0u || (layerB & colA) == 0u) continue;
+        vec4 s0b = imageLoad(u_bodyStatic, tc(j, 0, 4));
+        float mb = s0b.w;
+        int tb = int(s2b.x + 0.5);
+        float rB = (tb == 0) ? (min(spb.x, spb.z) + mb) : (spb.x + mb);
+        float hhB = (tb == 2) ? 0.0 : ((tb == 1) ? spb.y : max(spb.y + mb - rB, 0.0));
+        float bound = rA + hhA + rB + hhB;
+        vec3 dc = pa - pmb.xyz;
+        if (dot(dc, dc) >= bound * bound) continue;
+
+        bool ignored = false;
+        for (int k = 0; k < ignCnt; ++k) {
+            int bid = int(imageLoad(u_bodyIgnore, tc(ignOff + k, 0, 1)).x + 0.5);
+            if (bid == j) { ignored = true; break; }
+        }
+        if (ignored) continue;
+
+        vec4 qb = imageLoad(u_bodyState, tc(j, 1, 6));
+        vec3 axB = qRot(qb, vec3(0.0, 1.0, 0.0)) * hhB;
+        vec3 c1, c2;
+        closestPtsSegSeg(p1, q1, pmb.xyz - axB, pmb.xyz + axB, c1, c2);
+        vec3 dVec = c1 - c2;
+        float rs = rA + rB;
+        float d2 = dot(dVec, dVec);
+        if (d2 >= rs * rs) continue;
+
+        float dist = sqrt(max(d2, 0.0));
+        vec3 n = dist > 1e-6 ? (dVec / dist) : vec3(i < j ? 1.0 : -1.0, 0.0, 0.0);
+        float depth = rs - dist;
+        vec3 ptA = c1 - n * rA;
+        vec3 ptB = c2 + n * rB;
+        vec3 rArmA = ptA - pa;
+        vec3 rArmB = ptB - pmb.xyz;
+        vec3 rxnA = cross(rArmA, n);
+        vec3 rxnB = cross(rArmB, n);
+        float wA = ima + dot(rxnA, applyInvI(qa, iiA, rxnA));
+        float wB = imb + dot(rxnB, applyInvI(qb, s0b.xyz, rxnB));
+        float wSum = wA + wB;
+        if (wSum > 1e-12) {
+            float effD = (depth <= 0.002) ? depth : (0.002 + min((depth - 0.002) * 0.35, 0.006));
+            vec3 imp = n * (effD / wSum);
+            sumDp += imp * ima;
+            sumDth += applyInvI(qa, iiA, cross(rArmA, imp));
+            hitCount += 1.0;
+            maxEff = max(maxEff, effD);
+        }
+    }
+
+    imageStore(u_bodyDelta, tc(i, 0, 2), vec4(sumDp, hitCount));
+    imageStore(u_bodyDelta, tc(i, 1, 2), vec4(sumDth, maxEff));
+}
+"""
+
+_GLSL_APPLY_BODY_CONTACTS = _GLSL_COMMON + """
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= u_count) return;
+    vec4 d0 = imageLoad(u_bodyDelta, tc(i, 0, 2));
+    float hitCount = d0.w;
+    if (hitCount <= 0.5) return;
+    vec4 d1 = imageLoad(u_bodyDelta, tc(i, 1, 2));
+    float maxEff = d1.w;
+    float scale = (hitCount <= 1.5) ? 0.90 : min(1.0, 1.15 / hitCount);
+    vec3 dp = d0.xyz * scale;
+    vec3 dth = d1.xyz * scale;
+
+    vec4 pma = imageLoad(u_bodyState, tc(i, 0, 6));
+    vec4 qa = imageLoad(u_bodyState, tc(i, 1, 6));
+    pma.xyz += dp;
+    qa = qApplyAng(qa, dth);
+    imageStore(u_bodyState, tc(i, 0, 6), pma);
+    imageStore(u_bodyState, tc(i, 1, 6), qa);
+
+    if (maxEff > 0.0015) {
+        float splitFrac = min((maxEff - 0.0015) / maxEff, 0.85);
+        vec4 pp = imageLoad(u_bodyState, tc(i, 2, 6));
+        vec4 pr = imageLoad(u_bodyState, tc(i, 3, 6));
+        pp.xyz += dp * splitFrac;
+        pr = qApplyAng(pr, dth * splitFrac);
+        imageStore(u_bodyState, tc(i, 2, 6), pp);
+        imageStore(u_bodyState, tc(i, 3, 6), pr);
+    }
 }
 """
 
@@ -1576,8 +2066,8 @@ def _compile_gpu_shaders():
             _GLSL_RESET_LAMBDA,
         ),
         "solve_joints": _build(
-            [(0, "u_bodyState", rw), (1, "u_bodyStatic", ro), (2, "u_joints", ro), (3, "u_jointLambda", rw)],
-            [("INT", "u_batchOffset"), ("INT", "u_batchCount"), ("FLOAT", "u_dt"), ("FLOAT", "u_stiffScale")],
+            [(0, "u_bodyState", rw), (1, "u_bodyStatic", ro), (2, "u_joints", ro), (3, "u_jointLambda", rw), (4, "u_contactAccum", ro)],
+            [("INT", "u_batchOffset"), ("INT", "u_batchCount"), ("FLOAT", "u_dt"), ("FLOAT", "u_stiffScale"), ("INT", "u_postContact")],
             _GLSL_SOLVE_JOINTS,
         ),
         "solve_contacts": _build(
@@ -1587,6 +2077,16 @@ def _compile_gpu_shaders():
                 ("INT", "u_groundEnabled"), ("FLOAT", "u_groundZ"), ("INT", "u_boxManifold"),
             ],
             _GLSL_SOLVE_CONTACTS,
+        ),
+        "solve_body_contacts": _build(
+            [(0, "u_bodyState", ro), (1, "u_bodyStatic", ro), (2, "u_bodyIgnore", ro), (3, "u_bodyDelta", wo)],
+            [("INT", "u_count")],
+            _GLSL_SOLVE_BODY_CONTACTS,
+        ),
+        "apply_body_contacts": _build(
+            [(0, "u_bodyState", rw), (1, "u_bodyDelta", ro)],
+            [("INT", "u_count")],
+            _GLSL_APPLY_BODY_CONTACTS,
         ),
         "velocity": _build(
             [(0, "u_bodyState", rw), (1, "u_bodyStatic", ro), (2, "u_contactAccum", ro), (3, "u_poseOut", wo)],
@@ -1611,6 +2111,17 @@ def _make_tex(arr_vec4, count, stride_vec4):
     return gpu.types.GPUTexture((TEX_W, h), format="RGBA32F", data=buf)
 
 
+def _make_tex_from_scratch(arr_vec4, count, stride_vec4, scratch):
+    total = max(int(count), 1) * int(stride_vec4)
+    src = np.asarray(arr_vec4, dtype=np.float32).reshape((-1, 4))
+    n = min(len(src), total)
+    flat = scratch.reshape((-1, 4))
+    flat[:n] = src[:n]
+    h = scratch.shape[0]
+    buf = gpu.types.Buffer("FLOAT", scratch.size, scratch.ravel())
+    return gpu.types.GPUTexture((TEX_W, h), format="RGBA32F", data=buf)
+
+
 class BlenderGpuXpbdSolver:
     """Zero-dependency native Blender ``gpu.compute`` XPBD solver."""
 
@@ -1622,11 +2133,16 @@ class BlenderGpuXpbdSolver:
         self.p = problem
         self.shaders = _compile_gpu_shaders()
         self.batches = list(problem.joint_batches)
+        self.dist_batch_start = max(0, min(int(getattr(problem, "dist_batch_start", len(self.batches))), len(self.batches)))
+        self.has_body_collisions = bool(getattr(problem, "has_body_collisions", False))
         self.gravity = (float(problem.gravity[0]), float(problem.gravity[1]), float(problem.gravity[2]), 0.0)
 
         nb = problem.body_count
         nc = max(problem.collider_count, 1)
         nj = max(problem.joint_count, 1)
+        ign_arr = getattr(problem, "body_ignore", None)
+        if ign_arr is None or len(ign_arr) == 0:
+            ign_arr = np.zeros((max(nb, 1), 4), dtype=np.float32)
 
         self.tex_state = _make_tex(problem.body_state, nb, 6)
         self.tex_static = _make_tex(problem.body_static, nb, 4)
@@ -1635,20 +2151,26 @@ class BlenderGpuXpbdSolver:
         self.tex_joints = _make_tex(problem.joints, nj, 7)
         self.tex_lambda = _make_tex(np.zeros((nj, 4), dtype=np.float32), nj, 1)
         self.tex_contact = _make_tex(np.zeros((nb * 3, 4), dtype=np.float32), nb, 3)
+        self.tex_body_ignore = _make_tex(ign_arr, max(len(ign_arr), 1), 1)
+        self.tex_body_delta = _make_tex(np.zeros((nb * 2, 4), dtype=np.float32), nb, 2)
         self.tex_pose_out = _make_tex(_extract_pose_out(problem.body_state, nb), nb, 2)
+        self._kin_pad, _kin_h = _pad_to_tex(problem.kin_target, nb, 4)
+        self._col_pad, _col_h = _pad_to_tex(problem.colliders, nc, 6)
         self._last_kin = problem.kin_target.copy()
         self._last_cols = problem.colliders.copy()
         self.upload_count = 0
 
     def update_kinematics(self, kin_target_vec4, colliders_vec4=None):
         if self._last_kin is None or not np.array_equal(kin_target_vec4, self._last_kin):
-            self.tex_kin = _make_tex(kin_target_vec4, self.p.body_count, 4)
-            self._last_kin = kin_target_vec4.copy()
+            self.tex_kin = _make_tex_from_scratch(kin_target_vec4, self.p.body_count, 4, self._kin_pad)
+            self._last_kin[:] = kin_target_vec4
             self.upload_count += 1
         if colliders_vec4 is not None and self.p.collider_count > 0:
             if self._last_cols is None or not np.array_equal(colliders_vec4, self._last_cols):
-                self.tex_cols = _make_tex(colliders_vec4, max(self.p.collider_count, 1), 6)
-                self._last_cols = colliders_vec4.copy()
+                self.tex_cols = _make_tex_from_scratch(
+                    colliders_vec4, max(self.p.collider_count, 1), 6, self._col_pad
+                )
+                self._last_cols[:] = colliders_vec4
                 self.upload_count += 1
 
     def reset_state(self, body_state_vec4):
@@ -1660,10 +2182,16 @@ class BlenderGpuXpbdSolver:
         raw = np.asarray(self.tex_state.read(), dtype=np.float32).reshape((-1, 4))
         return raw[: self.p.body_count * 6].copy()
 
-    def update_static_and_joints(self, body_static_vec4, joints_vec4, joint_batches):
+    def update_static_and_joints(self, body_static_vec4, joints_vec4, joint_batches, dist_batch_start=None, has_body_collisions=None):
         self.tex_static = _make_tex(body_static_vec4, self.p.body_count, 4)
         self.tex_joints = _make_tex(joints_vec4, max(self.p.joint_count, 1), 7)
         self.batches = list(joint_batches)
+        if dist_batch_start is not None:
+            self.dist_batch_start = max(0, min(int(dist_batch_start), len(self.batches)))
+        else:
+            self.dist_batch_start = min(self.dist_batch_start, len(self.batches))
+        if has_body_collisions is not None:
+            self.has_body_collisions = bool(has_body_collisions)
 
     def step(
         self,
@@ -1680,6 +2208,7 @@ class BlenderGpuXpbdSolver:
         max_lin=25.0,
         max_ang=40.0,
         static_fric_ratio=1.25,
+        body_collisions=True,
     ):
         nb = self.p.body_count
         nj = self.p.joint_count
@@ -1694,8 +2223,64 @@ class BlenderGpuXpbdSolver:
         sh_rlam = self.shaders["reset_lambda"]
         sh_jnt = self.shaders["solve_joints"]
         sh_col = self.shaders["solve_contacts"]
+        sh_bcol = self.shaders["solve_body_contacts"]
+        sh_bapp = self.shaders["apply_body_contacts"]
         sh_vel = self.shaders["velocity"]
         sh_jd = self.shaders["joint_damp"]
+
+        chain_batches = self.batches[: self.dist_batch_start]
+        dist_batches = self.batches[self.dist_batch_start :]
+
+        def _dispatch_joint_batches(batch_list, post_contact):
+            if not batch_list:
+                return
+            sh_jnt.bind()
+            sh_jnt.image("u_bodyState", self.tex_state)
+            sh_jnt.image("u_bodyStatic", self.tex_static)
+            sh_jnt.image("u_joints", self.tex_joints)
+            sh_jnt.image("u_jointLambda", self.tex_lambda)
+            sh_jnt.image("u_contactAccum", self.tex_contact)
+            sh_jnt.uniform_float("u_dt", dt)
+            sh_jnt.uniform_float("u_stiffScale", float(stiffness_scale))
+            sh_jnt.uniform_int("u_postContact", 1 if post_contact else 0)
+            for _c, off, cnt in batch_list:
+                if cnt <= 0:
+                    continue
+                sh_jnt.uniform_int("u_batchOffset", off)
+                sh_jnt.uniform_int("u_batchCount", cnt)
+                gpu.compute.dispatch(sh_jnt, (cnt + 63) // 64, 1, 1)
+
+        def _dispatch_contacts():
+            if nc == 0 and not ground_enabled:
+                return
+            sh_col.bind()
+            sh_col.image("u_bodyState", self.tex_state)
+            sh_col.image("u_bodyStatic", self.tex_static)
+            sh_col.image("u_colliders", self.tex_cols)
+            sh_col.image("u_contactAccum", self.tex_contact)
+            sh_col.uniform_int("u_count", nb)
+            sh_col.uniform_int("u_colliderCount", nc)
+            sh_col.uniform_float("u_alpha", alpha)
+            sh_col.uniform_float("u_frameDt", max(float(frame_dt), 1e-5))
+            sh_col.uniform_int("u_groundEnabled", 1 if ground_enabled else 0)
+            sh_col.uniform_float("u_groundZ", float(ground_z))
+            sh_col.uniform_int("u_boxManifold", 1 if box_manifold else 0)
+            gpu.compute.dispatch(sh_col, grp_b, 1, 1)
+
+        def _dispatch_body_contacts():
+            sh_bcol.bind()
+            sh_bcol.image("u_bodyState", self.tex_state)
+            sh_bcol.image("u_bodyStatic", self.tex_static)
+            sh_bcol.image("u_bodyIgnore", self.tex_body_ignore)
+            sh_bcol.image("u_bodyDelta", self.tex_body_delta)
+            sh_bcol.uniform_int("u_count", nb)
+            gpu.compute.dispatch(sh_bcol, grp_b, 1, 1)
+
+            sh_bapp.bind()
+            sh_bapp.image("u_bodyState", self.tex_state)
+            sh_bapp.image("u_bodyDelta", self.tex_body_delta)
+            sh_bapp.uniform_int("u_count", nb)
+            gpu.compute.dispatch(sh_bapp, grp_b, 1, 1)
 
         for s in range(steps):
             alpha = (s + 1) / float(steps)
@@ -1719,34 +2304,20 @@ class BlenderGpuXpbdSolver:
                 gpu.compute.dispatch(sh_rlam, grp_j, 1, 1)
 
             for _it in range(iters):
-                if nj > 0:
-                    sh_jnt.bind()
-                    sh_jnt.image("u_bodyState", self.tex_state)
-                    sh_jnt.image("u_bodyStatic", self.tex_static)
-                    sh_jnt.image("u_joints", self.tex_joints)
-                    sh_jnt.image("u_jointLambda", self.tex_lambda)
-                    sh_jnt.uniform_float("u_dt", dt)
-                    sh_jnt.uniform_float("u_stiffScale", float(stiffness_scale))
-                    for _c, off, cnt in self.batches:
-                        if cnt <= 0:
-                            continue
-                        sh_jnt.uniform_int("u_batchOffset", off)
-                        sh_jnt.uniform_int("u_batchCount", cnt)
-                        gpu.compute.dispatch(sh_jnt, (cnt + 63) // 64, 1, 1)
+                _dispatch_joint_batches(chain_batches, False)
+                _dispatch_joint_batches(dist_batches, False)
+                _dispatch_contacts()
+                if body_collisions and self.has_body_collisions:
+                    _dispatch_body_contacts()
 
-                sh_col.bind()
-                sh_col.image("u_bodyState", self.tex_state)
-                sh_col.image("u_bodyStatic", self.tex_static)
-                sh_col.image("u_colliders", self.tex_cols)
-                sh_col.image("u_contactAccum", self.tex_contact)
-                sh_col.uniform_int("u_count", nb)
-                sh_col.uniform_int("u_colliderCount", nc)
-                sh_col.uniform_float("u_alpha", alpha)
-                sh_col.uniform_float("u_frameDt", max(float(frame_dt), 1e-5))
-                sh_col.uniform_int("u_groundEnabled", 1 if ground_enabled else 0)
-                sh_col.uniform_float("u_groundZ", float(ground_z))
-                sh_col.uniform_int("u_boxManifold", 1 if box_manifold else 0)
-                gpu.compute.dispatch(sh_col, grp_b, 1, 1)
+            if dist_batches:
+                _dispatch_joint_batches(dist_batches, True)
+                _dispatch_joint_batches(chain_batches, False)
+                _dispatch_contacts()
+                _dispatch_joint_batches(dist_batches, True)
+                if body_collisions and self.has_body_collisions:
+                    _dispatch_body_contacts()
+                _dispatch_contacts()
 
             sh_vel.bind()
             sh_vel.image("u_bodyState", self.tex_state)
@@ -1761,13 +2332,13 @@ class BlenderGpuXpbdSolver:
             sh_vel.uniform_float("u_staticFricRatio", float(static_fric_ratio))
             gpu.compute.dispatch(sh_vel, grp_b, 1, 1)
 
-            if joint_damping and nj > 0:
+            if joint_damping and chain_batches:
                 sh_jd.bind()
                 sh_jd.image("u_bodyState", self.tex_state)
                 sh_jd.image("u_bodyStatic", self.tex_static)
                 sh_jd.image("u_joints", self.tex_joints)
                 sh_jd.uniform_float("u_dampScale", float(damping_scale))
-                for _c, off, cnt in self.batches:
+                for _c, off, cnt in chain_batches:
                     if cnt <= 0:
                         continue
                     sh_jd.uniform_int("u_batchOffset", off)
@@ -1775,7 +2346,11 @@ class BlenderGpuXpbdSolver:
                     gpu.compute.dispatch(sh_jd, (cnt + 63) // 64, 1, 1)
 
     def read_poses(self):
-        raw = np.asarray(self.tex_pose_out.read(), dtype=np.float32).reshape((-1, 4))
+        tex_buf = self.tex_pose_out.read()
+        try:
+            raw = np.frombuffer(memoryview(tex_buf), dtype=np.float32).reshape((-1, 4))
+        except (TypeError, BufferError):
+            raw = np.asarray(tex_buf, dtype=np.float32).reshape((-1, 4))
         nb = self.p.body_count
         pairs = raw[: nb * 2].reshape((nb, 2, 4))
         return pairs[:, 0, :3].copy(), pairs[:, 1, :].copy()
@@ -1788,7 +2363,11 @@ class BlenderGpuXpbdSolver:
         self.tex_joints = None
         self.tex_lambda = None
         self.tex_contact = None
+        self.tex_body_ignore = None
+        self.tex_body_delta = None
         self.tex_pose_out = None
+        self._kin_pad = None
+        self._col_pad = None
         self._last_kin = None
         self._last_cols = None
 
@@ -1837,7 +2416,8 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
         else:
             inv_i = compute_box_inv_inertia(mass, float(he[0]), float(he[1]), float(he[2]), inertia_inflation)
 
-        sp = (r, 0.0, 0.0, 0.0) if st == SHAPE_SPHERE else ((r, ch * 0.5, 0.0, 0.0) if st == SHAPE_CAPSULE else (float(he[0]), float(he[1]), float(he[2]), 0.0))
+        c_idx = float(int(b.get("chainIndex", -1)))
+        sp = (r, 0.0, 0.0, c_idx) if st == SHAPE_SPHERE else ((r, ch * 0.5, 0.0, c_idx) if st == SHAPE_CAPSULE else (float(he[0]), float(he[1]), float(he[2]), c_idx))
         base = i * 6
         state[base + 0] = (pos[0], pos[1], pos[2], inv_m)
         state[base + 1] = rot
@@ -1868,7 +2448,8 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
         he = sh.get("halfExtents", (0.1, 0.1, 0.1))
         r = max(float(sh.get("radius", 0.1)), 0.0005)
         ch = max(float(sh.get("cylinderHeight", 0.0)), 0.0)
-        sp = (r, 0.0, 0.0, 0.0) if st == SHAPE_SPHERE else ((r, ch * 0.5, 0.0, 0.0) if st == SHAPE_CAPSULE else (float(he[0]), float(he[1]), float(he[2]), 0.0))
+        c_idx = float(int(b.get("chainIndex", -1)))
+        sp = (r, 0.0, 0.0, c_idx) if st == SHAPE_SPHERE else ((r, ch * 0.5, 0.0, c_idx) if st == SHAPE_CAPSULE else (float(he[0]), float(he[1]), float(he[2]), c_idx))
         cb = i * 6
         col_arr[cb + 0] = (pos[0], pos[1], pos[2], float(st))
         col_arr[cb + 1] = rot
@@ -1885,8 +2466,39 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
             valid_joints.append(j)
             edges.append((ia, ib, int(j.get("chainIndex", -1)), bodies[ia].get("motionType") != "DYNAMIC", bodies[ib].get("motionType") != "DYNAMIC"))
 
-    _colors, order, batches = color_joints_dsatur(edges)
-    j_arr = np.zeros((max(len(valid_joints), 1) * 7, 4), dtype=np.float32)
+    c_colors, order, batches = color_joints_dsatur(edges)
+
+    dist_limits = (payload.get("auxiliaryConstraints") or {}).get("distanceLimits") or payload.get("distanceLimits") or []
+    expanded_dists = []
+    dist_edges = []
+    for dl in dist_limits:
+        ia, ib = int(dl.get("bodyAId", -1)), int(dl.get("bodyBId", -1))
+        if not (0 <= ia < nb and 0 <= ib < nb and ia != ib):
+            continue
+        kin_a = bodies[ia].get("motionType") != "DYNAMIC"
+        kin_b = bodies[ib].get("motionType") != "DYNAMIC"
+        la = dl.get("localAnchorA", (0.0, 0.0, 0.0))
+        lb = dl.get("localAnchorB", (0.0, 0.0, 0.0))
+        comp = max(float(dl.get("compliance", 0.0)), 0.0)
+        max_d = max(float(dl.get("maxDistance", 0.0)), 0.0)
+        init_d = max(float(dl.get("initialDistance", max_d)), 0.0)
+        mult = max(float(dl.get("multiplier", 1.0)), 0.0)
+        min_d = min(max(float(dl.get("minDistance", 0.0)), 0.0), max_d)
+        min_mult = min(max(float(dl.get("minMultiplier", 0.0)), 0.0), mult)
+        expanded_dists.append((ia, ib, la, lb, max_d, init_d, mult, comp, min_d, min_mult))
+        dist_edges.append((ia, ib, -1, kin_a, kin_b))
+        tail_max_d = float(dl.get("tailMaxDistance", 0.0) or 0.0)
+        tla = dl.get("tailAnchorA")
+        tlb = dl.get("tailAnchorB")
+        if tail_max_d > 1e-5 and tla is not None and tlb is not None:
+            tail_init_d = max(float(dl.get("tailInitialDistance", tail_max_d)), 0.0)
+            tail_min_d = min(max(float(dl.get("tailMinDistance", 0.0)), 0.0), tail_max_d)
+            expanded_dists.append((ia, ib, tla, tlb, tail_max_d, tail_init_d, mult, comp, tail_min_d, min_mult))
+            dist_edges.append((ia, ib, -1, kin_a, kin_b))
+    _d_colors, d_order, d_batches = color_joints_dsatur(dist_edges)
+
+    total_joints = len(valid_joints) + len(expanded_dists)
+    j_arr = np.zeros((max(total_joints, 1) * 7, 4), dtype=np.float32)
     for out_i, src_i in enumerate(order):
         j = valid_joints[src_i]
         ia, ib = int(j["bodyAId"]), int(j["bodyBId"])
@@ -1933,11 +2545,78 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
         j_arr[jb + 5] = (lhalf[0], lhalf[1], lhalf[2], bullet_damping_to_ratio(ld, lk, eff_m, damp_scale))
         j_arr[jb + 6] = (msw, msw, mtw, bullet_damping_to_ratio(ad, ak, eff_m * 0.01, damp_scale))
 
+    offset_base = len(valid_joints)
+    color_base = (max(c_colors) + 1) if c_colors else 0
+    for d_out_i, d_src_i in enumerate(d_order):
+        ia, ib, la, lb, max_d, init_d, mult, comp, min_d, min_mult = expanded_dists[d_src_i]
+        jb = (offset_base + d_out_i) * 7
+        j_arr[jb + 0] = (float(ia), float(ib), float(JOINT_DIST_LIMIT), 0.0)
+        j_arr[jb + 1] = (float(la[0]), float(la[1]), float(la[2]), comp)
+        j_arr[jb + 2] = (float(lb[0]), float(lb[1]), float(lb[2]), 0.0)
+        j_arr[jb + 3] = (0.0, 0.0, 0.0, 1.0)
+        j_arr[jb + 4] = (0.0, 0.0, 0.0, 1.0)
+        # Keep j5.w / j6.w = 0.0 so slack motion has zero artificial damping.
+        j_arr[jb + 5] = (max_d, init_d, mult, 0.0)
+        j_arr[jb + 6] = (min_d, min_mult, 0.0, 0.0)
+    dist_batch_start = len(batches)
+    for dc, doff, dcnt in d_batches:
+        batches.append((color_base + dc, offset_base + doff, dcnt))
+
+    # Pack symmetric ignore adjacency CSR table (ignorePairs + distanceLimits).
+    ignore_adj = [set() for _ in range(nb)]
+    for pair in payload.get("ignorePairs", ()):
+        if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+            ia, ib = int(pair[0]), int(pair[1])
+            if 0 <= ia < nb and 0 <= ib < nb and ia != ib:
+                ignore_adj[ia].add(ib)
+                ignore_adj[ib].add(ia)
+    for dl in dist_limits:
+        ia, ib = int(dl.get("bodyAId", -1)), int(dl.get("bodyBId", -1))
+        if 0 <= ia < nb and 0 <= ib < nb and ia != ib:
+            ignore_adj[ia].add(ib)
+            ignore_adj[ib].add(ia)
+    ign_header = max(nb, 1)
+    ign_total = ign_header + sum(len(s) for s in ignore_adj)
+    body_ignore = np.zeros((ign_total, 4), dtype=np.float32)
+    cur_off = ign_header
+    for i in range(nb):
+        ids_sorted = sorted(ignore_adj[i])
+        body_ignore[i, 0] = float(cur_off)
+        body_ignore[i, 1] = float(len(ids_sorted))
+        for bid in ids_sorted:
+            body_ignore[cur_off, 0] = float(bid)
+            cur_off += 1
+
+    has_body_collisions = False
+    dyn_ids = [i for i in range(nb) if float(state[i * 6, 3]) > 0.0]
+    for a_idx in range(len(dyn_ids)):
+        ia = dyn_ids[a_idx]
+        ca_chain = int(round(float(static[ia * 4 + 1, 3])))
+        la_mask = int(static[ia * 4 + 2, 1] + 0.5)
+        ca_mask = int(static[ia * 4 + 2, 2] + 0.5)
+        if la_mask == 0 or ca_mask == 0:
+            continue
+        ign_a = ignore_adj[ia]
+        for b_idx in range(a_idx + 1, len(dyn_ids)):
+            ib = dyn_ids[b_idx]
+            if ib in ign_a:
+                continue
+            cb_chain = int(round(float(static[ib * 4 + 1, 3])))
+            if ca_chain >= 0 and ca_chain == cb_chain:
+                continue
+            lb_mask = int(static[ib * 4 + 2, 1] + 0.5)
+            cb_mask = int(static[ib * 4 + 2, 2] + 0.5)
+            if (la_mask & cb_mask) != 0 and (lb_mask & ca_mask) != 0:
+                has_body_collisions = True
+                break
+        if has_body_collisions:
+            break
+
     grav = tuple(float(v) for v in payload.get("worldSettings", {}).get("gravity", (0.0, 0.0, -9.81)))
     return XpbdProblemData(
         body_count=nb,
         collider_count=nc,
-        joint_count=len(valid_joints),
+        joint_count=total_joints,
         body_state=state,
         body_static=static,
         kin_target=kin,
@@ -1945,6 +2624,9 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
         joints=j_arr,
         joint_batches=batches,
         gravity=grav,
+        dist_batch_start=dist_batch_start,
+        body_ignore=body_ignore,
+        has_body_collisions=has_body_collisions,
     )
 
 
@@ -2007,6 +2689,89 @@ if bpy is not None:
                     names.add(dp[len(prefix):end])
         return names
 
+    def _is_constant_fcurve(fc):
+        if len(getattr(fc, "modifiers", ())) > 0:
+            return False
+        kps = getattr(fc, "keyframe_points", ())
+        n = len(kps)
+        if n <= 1:
+            return True
+        ys = [float(kp.co[1]) for kp in kps]
+        return (max(ys) - min(ys)) <= 1e-5
+
+    def _collect_animated_keyed_bone_names(armature):
+        names = set()
+        ad = getattr(armature, "animation_data", None)
+        action = getattr(ad, "action", None) if ad is not None else None
+        if action is None:
+            return names
+        try:
+            fcurves = _get_action_fcurves(action, armature)
+        except Exception:
+            return names
+        prefix = 'pose.bones["'
+        for fc in fcurves:
+            if getattr(fc, "mute", False):
+                continue
+            dp = getattr(fc, "data_path", "") or ""
+            if dp.startswith(prefix):
+                end = dp.find('"]', len(prefix))
+                if end > len(prefix) and not _is_constant_fcurve(fc):
+                    names.add(dp[len(prefix):end])
+        return names
+
+    def _mute_static_driven_fcurves(armature, driven_names, already_muted=None):
+        """Temporarily mute constant/zero-motion F-Curves on driven physics bones."""
+        animated = set()
+        muted_records = []
+        ad = getattr(armature, "animation_data", None)
+        action = getattr(ad, "action", None) if ad is not None else None
+        if action is None or not driven_names:
+            return animated, muted_records
+        try:
+            fcurves = _get_action_fcurves(action, armature)
+        except Exception:
+            return animated, muted_records
+        tracked = set(already_muted) if already_muted else set()
+        prefix = 'pose.bones["'
+        for fc in fcurves:
+            if getattr(fc, "mute", False):
+                continue
+            dp = getattr(fc, "data_path", "") or ""
+            if not dp.startswith(prefix):
+                continue
+            end = dp.find('"]', len(prefix))
+            if end <= len(prefix):
+                continue
+            bname = dp[len(prefix):end]
+            if bname not in driven_names:
+                continue
+            if _is_constant_fcurve(fc):
+                key = (dp, int(fc.array_index))
+                if key not in tracked:
+                    muted_records.append((dp, int(fc.array_index), False))
+                    tracked.add(key)
+                fc.mute = True
+            else:
+                animated.add(bname)
+        return animated, muted_records
+
+    def _restore_muted_fcurves(armature, muted_records):
+        if armature is None or not muted_records:
+            return
+        ad = getattr(armature, "animation_data", None)
+        action = getattr(ad, "action", None) if ad is not None else None
+        if action is None:
+            return
+        try:
+            fcurves = _get_action_fcurves(action, armature)
+        except Exception:
+            return
+        for dp, idx, orig_mute in muted_records:
+            fc = fcurves.find(dp, index=idx)
+            if fc is not None:
+                fc.mute = bool(orig_mute)
+
     def _clamp_local_quat_swing_twist(q_wxyz, max_swing, max_twist):
         """Clamp local PoseBone quaternion (Blender wxyz) via Swing-Twist around +Y."""
         q_xyzw = np.array([q_wxyz.x, q_wxyz.y, q_wxyz.z, q_wxyz.w], dtype=np.float32)
@@ -2066,6 +2831,7 @@ if bpy is not None:
 
         driver_entries = []
         damped_anchor_bones = set()
+        damped_track_bones = set()
         for drv in drivers:
             bi = int(drv["boneIndex"])
             if not (0 <= bi < len(bones)):
@@ -2104,8 +2870,10 @@ if bpy is not None:
                 bonerot0 = Quaternion(bones[bi].get("restRotWorld", (1.0, 0.0, 0.0, 0.0))).normalized()
                 body_to_bone_rot = (brot0.inverted() @ bonerot0).normalized()
 
-            if mode == "DAMPED_TRACK_ONLY" and bname in anchor_bones:
-                damped_anchor_bones.add(bname)
+            if mode == "DAMPED_TRACK_ONLY":
+                damped_track_bones.add(bname)
+                if bname in anchor_bones:
+                    damped_anchor_bones.add(bname)
 
             driver_entries.append({
                 "bname": bname,
@@ -2143,6 +2911,7 @@ if bpy is not None:
             "col_entries": col_entries,
             "driver_entries": driver_entries,
             "damped_anchor_bones": damped_anchor_bones,
+            "damped_track_bones": damped_track_bones,
             "driven_names": driven_names,
             "external_parent_names": external_parent_names,
         }
@@ -2161,12 +2930,13 @@ if bpy is not None:
     def _compute_undriven_anchor_mats(armature, arm_eval, cache, base_local_q, last_written_q):
         """Prevent DAMPED_TRACK_ONLY root bones from feeding physics back into their own ANCHOR."""
         damped_anchors = cache["damped_anchor_bones"]
-        if not damped_anchors:
+        damped_track = cache.get("damped_track_bones", damped_anchors)
+        if not damped_track:
             return None
         out = {}
         for entry in cache["driver_entries"]:
             bname = entry["bname"]
-            if bname not in damped_anchors:
+            if bname not in damped_track:
                 continue
             pb = armature.pose.bones.get(bname)
             pb_eval = arm_eval.pose.bones.get(bname)
@@ -2180,6 +2950,8 @@ if bpy is not None:
             lw = last_written_q.get(bname)
             if lw is None or abs(cur_q.dot(lw)) < 0.99995:
                 base_local_q[bname] = cur_q
+            if bname not in damped_anchors:
+                continue
             bq = base_local_q.get(bname, Quaternion((1.0, 0.0, 0.0, 0.0)))
             pname = entry["parent_name"]
             if pname is not None:
@@ -2194,13 +2966,13 @@ if bpy is not None:
             else:
                 m_base = entry["rest_rel"]
             out[bname] = m_base @ Matrix.LocRotScale(pb_eval.location, bq, pb_eval.scale)
-        return out
+        return out or None
 
     def _sample_kinematics_from_eval(arm_eval, payload, prev_kin, prev_cols, cache=None, undriven_mats=None):
         bodies = payload["bodies"]
         cols = payload["colliders"]
-        kin = prev_kin.reshape((max(len(bodies), 1), 4, 4)).copy()
-        c_arr = prev_cols.reshape((max(len(cols), 1), 6, 4)).copy()
+        kin = prev_kin.reshape((max(len(bodies), 1), 4, 4))
+        c_arr = prev_cols.reshape((max(len(cols), 1), 6, 4))
 
         if cache is not None:
             kin_iter = cache["kin_entries"]
@@ -2253,11 +3025,6 @@ if bpy is not None:
                 c_arr[i, 3] = (wq.x, wq.y, wq.z, wq.w)
 
         return kin.reshape((-1, 4)), c_arr.reshape((-1, 4))
-
-    def _sample_kinematics_for_current_frame(armature, payload, prev_kin, prev_cols, depsgraph=None, cache=None, undriven_mats=None):
-        dg = depsgraph if depsgraph is not None else bpy.context.evaluated_depsgraph_get()
-        arm_eval = armature.evaluated_get(dg)
-        return _sample_kinematics_from_eval(arm_eval, payload, prev_kin, prev_cols, cache=cache, undriven_mats=undriven_mats)
 
     def _build_snapped_state_from_eval(arm_eval, problem, cache):
         """Align ALL dynamic/kinematic bodies & moving colliders to ``arm_eval`` with zero velocity."""
@@ -2401,8 +3168,7 @@ if bpy is not None:
             else:
                 m_base = entry["rest_rel"]
 
-            _bl, base_rot, _bs = m_base.decompose()
-            base_rot.normalize()
+            base_rot = m_base.to_3x3().normalized().to_quaternion()
             inf = entry["influence"]
             mode = entry["mode"]
 
@@ -2497,14 +3263,6 @@ if bpy is not None:
 
         return results
 
-    def _compute_driver_bone_rotations(armature, payload, body_pos, body_rot_xyzw, depsgraph=None, cache=None, prev_local_q=None):
-        """Convert solved body world poses into PoseBone local ``rotation_quaternion``."""
-        dg = depsgraph if depsgraph is not None else bpy.context.evaluated_depsgraph_get()
-        arm_eval = armature.evaluated_get(dg)
-        rc = cache if cache is not None else _build_rig_cache(armature, payload)
-        poses = _compute_driver_bone_poses(armature, arm_eval, body_pos, body_rot_xyzw, rc, prev_local_q=prev_local_q)
-        return {bname: q for bname, (q, _loc) in poses.items()}
-
     def _pause_bullet_world(scene):
         rbw = getattr(scene, "rigidbody_world", None)
         if rbw is None:
@@ -2585,8 +3343,9 @@ if bpy is not None:
             solver.reset_state(snapped_state)
             solver.update_kinematics(kin, cols)
 
+            body_col = bool(getattr(settings, "gpu_body_collisions", True))
             for _ in range(max(int(preroll), 0)):
-                solver.step(frame_dt, substeps=substeps, constraint_iters=c_iters, joint_damping=j_damp, gyroscopic=gyro, box_manifold=manifold)
+                solver.step(frame_dt, substeps=substeps, constraint_iters=c_iters, joint_damping=j_damp, gyroscopic=gyro, box_manifold=manifold, body_collisions=body_col)
 
             sampled_frames = []
             bone_curves = {}
@@ -2601,7 +3360,7 @@ if bpy is not None:
                 undriven = _compute_undriven_anchor_mats(armature, arm_eval, cache, base_local_q, last_written_q)
                 kin, cols = _sample_kinematics_from_eval(arm_eval, payload, kin, cols, cache=cache, undriven_mats=undriven)
                 solver.update_kinematics(kin, cols)
-                solver.step(frame_dt, substeps=substeps, constraint_iters=c_iters, joint_damping=j_damp, gyroscopic=gyro, box_manifold=manifold)
+                solver.step(frame_dt, substeps=substeps, constraint_iters=c_iters, joint_damping=j_damp, gyroscopic=gyro, box_manifold=manifold, body_collisions=body_col)
                 if (f - int(frame_start)) % step == 0 or f == int(frame_end):
                     pos, rot = solver.read_poses()
                     b_poses = _compute_driver_bone_poses(
@@ -2683,7 +3442,10 @@ if bpy is not None:
             )
             self.solver = create_xpbd_solver(self.problem, prefer_gpu=self.prefer_gpu)
             self.cache = _build_rig_cache(armature, self.payload)
-            self.keyed_bones = _collect_keyed_bone_names(armature)
+            animated_driven, self.muted_fcurves = _mute_static_driven_fcurves(
+                armature, self.cache["driven_names"]
+            )
+            self.keyed_bones = _collect_animated_keyed_bone_names(armature)
 
             # Save original pre-preview PoseBone transforms so stop/reset/mode-switch restores cleanly
             self.orig_poses = {}
@@ -2722,7 +3484,7 @@ if bpy is not None:
             self.ema_bone_ms = 0.0
             self.ema_total_ms = 0.0
             self._has_perf = False
-            self.has_keyed_driven_bones = bool(self.keyed_bones & self.cache["driven_names"])
+            self.has_keyed_driven_bones = bool(animated_driven)
             self._pending_async_pose = False
             self._pending_fk_snapshot = None
             self._pending_dt = 1.0 / 30.0
@@ -2738,7 +3500,14 @@ if bpy is not None:
                 if 0 <= ia < self.problem.body_count and 0 <= ib < self.problem.body_count:
                     self.overlay_body_ids.append(float(ia))
                     self.overlay_body_ids.append(float(ib))
+            self.overlay_dist_body_ids = []
+            for dl in (self.payload.get("auxiliaryConstraints") or {}).get("distanceLimits", []):
+                ia, ib = int(dl["bodyAId"]), int(dl["bodyBId"])
+                if 0 <= ia < self.problem.body_count and 0 <= ib < self.problem.body_count:
+                    self.overlay_dist_body_ids.append(float(ia))
+                    self.overlay_dist_body_ids.append(float(ib))
             self._gpu_overlay_batch = None
+            self._gpu_dist_overlay_batch = None
             self._overlay_uses_gpu = isinstance(self.solver, BlenderGpuXpbdSolver) and (_compile_overlay_shader() is not None)
 
             # Snap ALL bodies & colliders directly to the CURRENT frame's armature pose (zero teleport!)
@@ -2891,7 +3660,99 @@ if bpy is not None:
             self.problem.body_static = rebuilt.body_static
             self.problem.joints = rebuilt.joints
             self.problem.joint_batches = rebuilt.joint_batches
-            self.solver.update_static_and_joints(rebuilt.body_static, rebuilt.joints, rebuilt.joint_batches)
+            self.problem.dist_batch_start = rebuilt.dist_batch_start
+            self.problem.has_body_collisions = rebuilt.has_body_collisions
+            self.solver.update_static_and_joints(
+                rebuilt.body_static,
+                rebuilt.joints,
+                rebuilt.joint_batches,
+                dist_batch_start=rebuilt.dist_batch_start,
+                has_body_collisions=rebuilt.has_body_collisions,
+            )
+
+        def hot_reload_params(self, context, arm):
+            """Hot-reload updated body/joint params in place without resetting live poses."""
+            settings = context.scene.rbs_settings
+            new_payload, _ = collect_armature_rbsb(context, arm, include_vanilla=True, pose_source="INITIAL")
+            rebuilt = build_problem_from_rbsb(
+                new_payload,
+                lin_stiff_scale=float(settings.gpu_lin_stiff_scale),
+                ang_stiff_scale=float(settings.gpu_ang_stiff_scale),
+                damp_scale=float(settings.gpu_damping_scale),
+                inertia_inflation=float(settings.gpu_inertia_inflation),
+            )
+            if (
+                rebuilt.body_count != self.problem.body_count
+                or rebuilt.collider_count != self.problem.collider_count
+                or len(rebuilt.body_ignore) != len(self.problem.body_ignore)
+            ):
+                return False
+
+            nb = self.problem.body_count
+            old_joint_count = int(self.problem.joint_count)
+            cur_state = self.solver.read_state().reshape((nb, 6, 4))
+            new_state = rebuilt.body_state.reshape((nb, 6, 4))
+            # Preserve live positions, rotations, prev poses, and velocities; update dynamic scalars.
+            cur_state[:, 0, 3] = new_state[:, 0, 3]
+            cur_state[:, 4, 3] = new_state[:, 4, 3]
+            cur_state[:, 5, 3] = new_state[:, 5, 3]
+
+            self.payload = new_payload
+            self.cache = _build_rig_cache(arm, new_payload)
+            for entry in self.cache["driver_entries"]:
+                bname = entry["bname"]
+                if bname not in self.orig_poses:
+                    pb = arm.pose.bones.get(bname)
+                    if pb is not None:
+                        self.orig_poses[bname] = (
+                            str(pb.rotation_mode),
+                            pb.rotation_quaternion.copy(),
+                            pb.rotation_euler.copy(),
+                            pb.location.copy(),
+                        )
+            tracked_muted = {(bn, cn) for bn, cn, _orig in self.muted}
+            for pb in arm.pose.bones:
+                for con in pb.constraints:
+                    if _is_xpbd_driver_constraint(con):
+                        key = (pb.name, con.name)
+                        if key not in tracked_muted:
+                            self.muted.append((pb.name, con.name, bool(con.mute)))
+                            tracked_muted.add(key)
+                        if not con.mute:
+                            con.mute = True
+            already_fc = {(dp, idx) for dp, idx, _orig in self.muted_fcurves}
+            animated_driven, new_muted_fcs = _mute_static_driven_fcurves(
+                arm, self.cache["driven_names"], already_muted=already_fc
+            )
+            if new_muted_fcs:
+                self.muted_fcurves.extend(new_muted_fcs)
+            self.keyed_bones = _collect_animated_keyed_bone_names(arm)
+            self.has_keyed_driven_bones = bool(animated_driven)
+            self.problem.body_static = rebuilt.body_static
+            self.problem.joints = rebuilt.joints
+            self.problem.joint_batches = rebuilt.joint_batches
+            self.problem.dist_batch_start = rebuilt.dist_batch_start
+            self.problem.has_body_collisions = rebuilt.has_body_collisions
+            self.problem.joint_count = rebuilt.joint_count
+            self.solver.p.joint_count = rebuilt.joint_count
+
+            self.solver.reset_state(cur_state.reshape((-1, 4)))
+            if isinstance(self.solver, BlenderGpuXpbdSolver) and rebuilt.joint_count != old_joint_count:
+                nj = max(rebuilt.joint_count, 1)
+                self.solver.tex_lambda = _make_tex(np.zeros((nj, 4), dtype=np.float32), nj, 1)
+            self.solver.update_static_and_joints(
+                rebuilt.body_static,
+                rebuilt.joints,
+                rebuilt.joint_batches,
+                dist_batch_start=rebuilt.dist_batch_start,
+                has_body_collisions=rebuilt.has_body_collisions,
+            )
+            if str(settings.gpu_preview_mode) == "LIVE_ARMATURE":
+                dg = context.evaluated_depsgraph_get()
+                arm_eval = arm.evaluated_get(dg)
+                _compute_undriven_anchor_mats(arm, arm_eval, self.cache, self.base_local_q, self.last_written_q)
+                self.apply_current_poses_to_armature(arm, depsgraph=dg, smoothing=0.0)
+            return True
 
         def ensure_gpu_overlay_batch(self):
             if self._gpu_overlay_batch is not None:
@@ -2905,6 +3766,19 @@ if bpy is not None:
             from gpu_extras.batch import batch_for_shader
             self._gpu_overlay_batch = batch_for_shader(sh, "LINES", {"in_body_id": self.overlay_body_ids})
             return self._gpu_overlay_batch
+
+        def ensure_gpu_dist_overlay_batch(self):
+            if self._gpu_dist_overlay_batch is not None:
+                return self._gpu_dist_overlay_batch
+            if not self.overlay_dist_body_ids:
+                return None
+            sh = _compile_overlay_shader()
+            if sh is None:
+                self._overlay_uses_gpu = False
+                return None
+            from gpu_extras.batch import batch_for_shader
+            self._gpu_dist_overlay_batch = batch_for_shader(sh, "LINES", {"in_body_id": self.overlay_dist_body_ids})
+            return self._gpu_dist_overlay_batch
 
         def step_once(self, scene, dt, depsgraph=None, step_multiplier=1, defer_readback=False):
             arm = bpy.data.objects.get(self.armature_name)
@@ -2935,6 +3809,7 @@ if bpy is not None:
                 joint_damping=jd,
                 gyroscopic=cfg["gyroscopic"],
                 box_manifold=cfg["box_manifold"],
+                body_collisions=bool(getattr(s, "gpu_body_collisions", True)),
             )
             solve_ms = (time.perf_counter() - t_solve0) * 1000.0
 
@@ -3005,6 +3880,8 @@ if bpy is not None:
                     con = pb.constraints.get(cname) if pb is not None else None
                     if con is not None:
                         con.mute = orig
+                _restore_muted_fcurves(arm, getattr(self, "muted_fcurves", ()))
+                self.muted_fcurves = []
                 arm.update_tag(refresh={"DATA"})
             if self._proxies_auto_hidden:
                 sc = bpy.data.scenes.get(self.scene_name)
@@ -3014,6 +3891,7 @@ if bpy is not None:
             _restore_bullet_world(self.saved_rbw)
             self.saved_rbw = None
             self._gpu_overlay_batch = None
+            self._gpu_dist_overlay_batch = None
             self.solver.dispose()
 
     def _draw_gpu_overlay():
@@ -3028,14 +3906,19 @@ if bpy is not None:
         if isinstance(ses.solver, BlenderGpuXpbdSolver) and ses._overlay_uses_gpu and ses.solver.tex_pose_out is not None:
             sh = _compile_overlay_shader()
             batch = ses.ensure_gpu_overlay_batch()
-            if sh is not None and batch is not None:
+            dist_batch = ses.ensure_gpu_dist_overlay_batch()
+            if sh is not None and (batch is not None or dist_batch is not None):
                 mvp = gpu.matrix.get_projection_matrix() @ gpu.matrix.get_model_view_matrix()
                 sh.bind()
                 sh.uniform_sampler("u_poseOut", ses.solver.tex_pose_out)
                 sh.uniform_float("u_mvp", mvp)
-                sh.uniform_float("u_color", (0.2, 0.95, 0.55, 0.95))
                 gpu.state.line_width_set(2.0)
-                batch.draw(sh)
+                if batch is not None:
+                    sh.uniform_float("u_color", (0.2, 0.95, 0.55, 0.95))
+                    batch.draw(sh)
+                if dist_batch is not None:
+                    sh.uniform_float("u_color", (1.0, 0.72, 0.18, 0.95))
+                    dist_batch.draw(sh)
                 return
 
         # CPU fallback overlay (for NumpyXpbdSolver or if custom sampler shader is unsupported)
@@ -3048,14 +3931,26 @@ if bpy is not None:
             if 0 <= ia < len(pos) and 0 <= ib < len(pos):
                 coords.append((float(pos[ia, 0]), float(pos[ia, 1]), float(pos[ia, 2])))
                 coords.append((float(pos[ib, 0]), float(pos[ib, 1]), float(pos[ib, 2])))
-        if not coords:
+        dist_coords = []
+        for dl in (ses.payload.get("auxiliaryConstraints") or {}).get("distanceLimits", []):
+            ia, ib = int(dl["bodyAId"]), int(dl["bodyBId"])
+            if 0 <= ia < len(pos) and 0 <= ib < len(pos):
+                dist_coords.append((float(pos[ia, 0]), float(pos[ia, 1]), float(pos[ia, 2])))
+                dist_coords.append((float(pos[ib, 0]), float(pos[ib, 1]), float(pos[ib, 2])))
+        if not coords and not dist_coords:
             return
         sh = gpu.shader.from_builtin("UNIFORM_COLOR")
-        batch = batch_for_shader(sh, "LINES", {"pos": coords})
-        sh.bind()
-        sh.uniform_float("color", (0.2, 0.95, 0.55, 0.95))
         gpu.state.line_width_set(2.0)
-        batch.draw(sh)
+        if coords:
+            batch = batch_for_shader(sh, "LINES", {"pos": coords})
+            sh.bind()
+            sh.uniform_float("color", (0.2, 0.95, 0.55, 0.95))
+            batch.draw(sh)
+        if dist_coords:
+            dbatch = batch_for_shader(sh, "LINES", {"pos": dist_coords})
+            sh.bind()
+            sh.uniform_float("color", (1.0, 0.72, 0.18, 0.95))
+            dbatch.draw(sh)
 
     def _gpu_frame_change_pre(scene, _depsgraph=None):
         """Apply previously dispatched GPU poses BEFORE Blender skins meshes (single CPU pass)."""
@@ -3212,6 +4107,39 @@ if bpy is not None:
             if restore_backend_prop:
                 _set_backend_prop_silently(sc.rbs_settings, "BULLET_CPU")
         _tag_all_view3d_redraw()
+
+    def refresh_active_gpu_session(context=None, armature=None):
+        """Rebuild the live XPBD GPU preview session after topology/distance-limit edits."""
+        ses = _ACTIVE_SESSION
+        if ses is None:
+            return None
+        if armature is not None and ses.armature_name != armature.name:
+            return ses
+        ctx = context if context is not None else getattr(bpy, "context", None)
+        arm = armature if armature is not None else bpy.data.objects.get(ses.armature_name)
+        stop_gpu_preview(restore_backend_prop=False)
+        if ctx is None or arm is None:
+            return None
+        try:
+            return start_xpbd_preview(ctx, armature=arm, require_gpu_in_ui=False)
+        except RuntimeError:
+            return None
+
+    def hot_reload_active_gpu_params(context=None, armature=None):
+        """Update live XPBD GPU session parameters in place, falling back to full rebuild on topology change."""
+        ses = _ACTIVE_SESSION
+        if ses is None:
+            return None
+        if armature is not None and ses.armature_name != armature.name:
+            return ses
+        ctx = context if context is not None else getattr(bpy, "context", None)
+        arm = armature if armature is not None else bpy.data.objects.get(ses.armature_name)
+        if ctx is None or arm is None:
+            return None
+        if not ses.hot_reload_params(ctx, arm):
+            return refresh_active_gpu_session(ctx, armature=arm)
+        _tag_all_view3d_redraw()
+        return ses
 
     def on_solver_backend_updated(settings, context):
         if _SUPPRESS_BACKEND_CB or context is None or getattr(context, "scene", None) is None:

@@ -11,6 +11,12 @@ from .core import (
     _update_static_ik_helpers,
 )
 from .properties import AYARBS_ChainPreset, AYARBS_Settings
+from .selection_sync import (
+    AYARBS_OT_resolve_mixed_param,
+    register_selection_sync_msgbus,
+    reset_selection_sync_state,
+    unregister_selection_sync_msgbus,
+)
 from .ik import (
     AYARBS_OT_create_ik_chain,
     AYARBS_OT_remove_ik,
@@ -24,6 +30,7 @@ from .chain import (
     AYARBS_OT_toggle_physics_mute,
     AYARBS_OT_reset_body_positions,
     AYARBS_OT_optimize_baked_preview,
+    AYARBS_OT_apply_mesh_modifiers,
     AYARBS_OT_create_damped_follow,
     AYARBS_OT_reset_chain_defaults,
     AYARBS_OT_add_chain_preset,
@@ -33,6 +40,15 @@ from .chain import (
     AYARBS_OT_toggle_body_proxies,
     AYARBS_OT_remove_chain,
     AYARBS_OT_remove_chain_selected,
+)
+from .distance_limit import (
+    AYARBS_OT_add_distance_limit,
+    AYARBS_OT_remove_distance_limit_selected,
+    AYARBS_OT_remove_distance_limit,
+    AYARBS_OT_remove_all_distance_limits,
+    AYARBS_OT_select_distance_limit_bones,
+    ensure_distance_overlay_handler,
+    remove_distance_overlay_handler,
 )
 from .colliders import (
     AYARBS_OT_add_colliders,
@@ -63,6 +79,7 @@ from .unity_bridge import (
     AYARBS_OT_validate_unity_bridge,
     AYARBS_OT_export_unity_bridge,
     AYARBS_OT_export_unity_physics_only,
+    AYARBS_OT_convert_unity_materials,
 )
 from .unity_livelink import (
     AYARBS_OT_unity_livelink_toggle,
@@ -104,6 +121,7 @@ CLASSES = (
     AYARBS_OT_toggle_physics_mute,
     AYARBS_OT_reset_body_positions,
     AYARBS_OT_optimize_baked_preview,
+    AYARBS_OT_apply_mesh_modifiers,
     AYARBS_OT_create_damped_follow,
     AYARBS_OT_reset_chain_defaults,
     AYARBS_OT_add_chain_preset,
@@ -111,6 +129,12 @@ CLASSES = (
     AYARBS_OT_export_chain_presets,
     AYARBS_OT_import_chain_presets,
     AYARBS_OT_remove_chain_selected,
+    AYARBS_OT_add_distance_limit,
+    AYARBS_OT_remove_distance_limit_selected,
+    AYARBS_OT_remove_distance_limit,
+    AYARBS_OT_remove_all_distance_limits,
+    AYARBS_OT_select_distance_limit_bones,
+    AYARBS_OT_resolve_mixed_param,
     AYARBS_OT_add_colliders,
     AYARBS_OT_toggle_colliders,
     AYARBS_OT_toggle_body_proxies,
@@ -133,6 +157,7 @@ CLASSES = (
     AYARBS_OT_validate_unity_bridge,
     AYARBS_OT_export_unity_bridge,
     AYARBS_OT_export_unity_physics_only,
+    AYARBS_OT_convert_unity_materials,
     AYARBS_OT_unity_livelink_toggle,
     AYARBS_OT_unity_livelink_push_full,
     AYARBS_OT_unity_livelink_push_patch,
@@ -251,6 +276,17 @@ def _remove_own_handlers():
                     pass
 
     try:
+        unregister_selection_sync_msgbus()
+        reset_selection_sync_state()
+    except (AttributeError, RuntimeError, ValueError):
+        pass
+
+    try:
+        remove_distance_overlay_handler()
+    except (AttributeError, RuntimeError, ValueError):
+        pass
+
+    try:
         stop_livelink_server()
     except (AttributeError, RuntimeError, ValueError, OSError):
         pass
@@ -359,6 +395,8 @@ def register():
         bpy.app.handlers.depsgraph_update_post.append(_rbs_depsgraph_update_post)
     if _rbs_livelink_depsgraph_post not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_rbs_livelink_depsgraph_post)
+    ensure_distance_overlay_handler()
+    register_selection_sync_msgbus()
     _rbs_load_post(None)
     try:
         bpy.app.timers.register(_rbs_deferred_repair, first_interval=0.1)
@@ -367,6 +405,9 @@ def register():
 
 
 def unregister():
+    unregister_selection_sync_msgbus()
+    reset_selection_sync_state()
+    remove_distance_overlay_handler()
     stop_livelink_server()
     stop_gpu_preview()
     dispose_gpu_caches()

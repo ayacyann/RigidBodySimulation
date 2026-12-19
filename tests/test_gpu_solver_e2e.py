@@ -527,23 +527,754 @@ def main():
     assert rest_ang_fd > 2.0, f"Drop-frame df>=6 snapped back to rest pose (flicker regression): rest_ang={rest_ang_fd:.2f}deg"
     assert dr_ov < 55.0 and ddr_ov < 30.0 and dt_ov < 0.28, f"Collider overlap exploded: dt={dt_ov:.3f} dr={dr_ov:.1f} ddr={ddr_ov:.1f}"
 
-    # 8d. Explicit DAMPED_TRACK_ONLY root bone follow must not self-excite on static pose
+    # 8d. Automatic ROOT_FOLLOW & explicit DAMPED_TRACK_ONLY root bone follow
     sc_df, arm_df, hdf = _build_5bone_hair()
-    bridge_e2e._select_pose_bones(arm_df, ["Hair_01"])
-    assert bpy.ops.rbs.create_damped_follow() == {"FINISHED"}
+    payload_df, _ = ub.collect_armature_rbsb(bpy.context, arm_df, include_vanilla=True, pose_source="INITIAL")
+    bn_df = {i: b["name"] for i, b in enumerate(payload_df["skeleton"]["bones"])}
+    root_drv_auto = next((d for d in payload_df["boneDrivers"] if bn_df.get(d["boneIndex"]) == "Hair_01"), None)
+    assert root_drv_auto is not None and root_drv_auto["mode"] == "DAMPED_TRACK_ONLY", (
+        f"build_chain root Hair_01 missing DAMPED_TRACK_ONLY driver: {root_drv_auto}"
+    )
     sc_df.rbs_settings.solver_backend = "XPBD_GPU"
     anc0 = gs._ACTIVE_SESSION.last_pos[0].copy()
     dt_df, dr_df, _ = _measure_chain_continuity(arm_df, hdf, range(1, 13))
     anc_drift = float(np.linalg.norm(gs._ACTIVE_SESSION.last_pos[0] - anc0))
     assert dr_df < 1.5 and dt_df < 0.003 and anc_drift < 0.002, (
-        f"DAMPED_TRACK_ONLY feedback loop detected: dr={dr_df:.2f} dt={dt_df:.4f} anc_drift={anc_drift:.4f}"
+        f"Auto DAMPED_TRACK_ONLY feedback loop detected: dr={dr_df:.2f} dt={dt_df:.4f} anc_drift={anc_drift:.4f}"
     )
     sc_df.rbs_settings.solver_backend = "BULLET_CPU"
+
+    # Bent-forward pose: root bone Hair_01 must visibly droop & follow_strength hot-reload must be monotonic
+    sc_db, arm_db, hdb = _build_5bone_hair()
+    ph_db = arm_db.pose.bones["Head"]
+    ph_db.rotation_mode = "QUATERNION"
+    ph_db.rotation_quaternion = Euler((math.radians(90.0), 0.0, 0.0)).to_quaternion()
+    bpy.context.view_layer.update()
+    bridge_e2e._select_pose_bones(arm_db, ["Hair_01"])
+    sc_db.rbs_settings.linear_damping = 0.40
+    sc_db.rbs_settings.angular_damping = 0.45
+    sc_db.rbs_settings.spring_stiffness = 12.0
+    sc_db.rbs_settings.spring_damping = 8.0
+    sc_db.rbs_settings.angular_spring_scale = 0.005
+    sc_db.rbs_settings.max_swing_angle = math.radians(85.0)
+    sc_db.rbs_settings.follow_strength = 0.45
+    assert bpy.ops.rbs.apply_chain_settings() == {"FINISHED"}
+    sc_db.rbs_settings.solver_backend = "XPBD_GPU"
+    for _ in range(45):
+        gs._ACTIVE_SESSION.step_once(sc_db, 1.0 / 30.0)
+    q45 = arm_db.pose.bones["Hair_01"].rotation_quaternion.normalized()
+    ang_45 = math.degrees(2.0 * math.acos(min(1.0, abs(q45.w))))
+    sc_db.rbs_settings.follow_strength = 0.85
+    assert bpy.ops.rbs.apply_chain_settings() == {"FINISHED"}
+    q85 = arm_db.pose.bones["Hair_01"].rotation_quaternion.normalized()
+    ang_85 = math.degrees(2.0 * math.acos(min(1.0, abs(q85.w))))
+    assert ang_45 > 1.2, f"Root bone Hair_01 did not droop with follow=0.45: {ang_45:.2f}deg"
+    assert ang_85 > ang_45 * 1.4, f"follow_strength hot-reload not monotonic: ang_45={ang_45:.2f} ang_85={ang_85:.2f}"
+    sc_db.rbs_settings.solver_backend = "BULLET_CPU"
+
+    # Explicit create_damped_follow() static stability check
+    sc_df2, arm_df2, hdf2 = _build_5bone_hair()
+    bridge_e2e._select_pose_bones(arm_df2, ["Hair_01"])
+    assert bpy.ops.rbs.create_damped_follow() == {"FINISHED"}
+    sc_df2.rbs_settings.solver_backend = "XPBD_GPU"
+    anc0_2 = gs._ACTIVE_SESSION.last_pos[0].copy()
+    dt_df2, dr_df2, _ = _measure_chain_continuity(arm_df2, hdf2, range(1, 13))
+    anc_drift2 = float(np.linalg.norm(gs._ACTIVE_SESSION.last_pos[0] - anc0_2))
+    assert dr_df2 < 1.5 and dt_df2 < 0.003 and anc_drift2 < 0.002, (
+        f"DAMPED_TRACK_ONLY feedback loop detected: dr={dr_df2:.2f} dt={dt_df2:.4f} anc_drift={anc_drift2:.4f}"
+    )
+    sc_df2.rbs_settings.solver_backend = "BULLET_CPU"
+
+    # 8e. Constant/static F-Curves on driven bones auto-mute to unlock single-pass GPU playback, then restore cleanly
+    sc_fc, arm_fc, hfc = _build_5bone_hair()
+    for bn in hfc[1:]:
+        pb_fc = arm_fc.pose.bones[bn]
+        pb_fc.rotation_mode = "QUATERNION"
+        pb_fc.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        pb_fc.keyframe_insert("rotation_quaternion", frame=1)
+        pb_fc.keyframe_insert("rotation_quaternion", frame=15)
+    sc_fc.frame_set(1)
+    sc_fc.rbs_settings.solver_backend = "XPBD_GPU"
+    ses_fc = gs._ACTIVE_SESSION
+    assert ses_fc.has_keyed_driven_bones is False, "Constant F-Curves should NOT disable single-pass playback!"
+    assert len(ses_fc.muted_fcurves) >= 16, f"Expected >=16 muted constant F-Curves, got {len(ses_fc.muted_fcurves)}"
+    sc_fc.rbs_settings.solver_backend = "BULLET_CPU"
+    fcs_restored = gs._get_action_fcurves(arm_fc.animation_data.action, arm_fc)
+    for dp_r, idx_r, _orig_r in [(f'pose.bones["{bn}"].rotation_quaternion', c, False) for bn in hfc[1:] for c in range(4)]:
+        fc_r = fcs_restored.find(dp_r, index=idx_r)
+        assert fc_r is not None and fc_r.mute is False, f"F-Curve not restored after GPU preview stop: {dp_r}[{idx_r}]"
+
+    # Truly animated curve on a driven bone MUST stay unmuted and keep has_keyed_driven_bones=True
+    pb_an = arm_fc.pose.bones[hfc[1]]
+    sc_fc.frame_set(10)
+    pb_an.rotation_quaternion = Euler((math.radians(30.0), 0.0, 0.0)).to_quaternion()
+    pb_an.keyframe_insert("rotation_quaternion", frame=10)
+    sc_fc.frame_set(1)
+    sc_fc.rbs_settings.solver_backend = "XPBD_GPU"
+    assert gs._ACTIVE_SESSION.has_keyed_driven_bones is True, "Truly animated driven bone curve must disable single-pass!"
+    sc_fc.rbs_settings.solver_backend = "BULLET_CPU"
+
+    # 9. Two-bone distance limit: Bullet CPU + XPBD GPU parity + live preview hot-update + bake + DISTANCE_ANCHOR
+    def _build_two_skirt_chains(arm_scale=1.0):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        sc_d = bpy.context.scene
+        sc_d.render.fps = 30
+        sc_d.frame_start = 1
+        sc_d.frame_end = 40
+        ad_d = bpy.data.armatures.new("DistArm")
+        ao_d = bpy.data.objects.new("DistArm", ad_d)
+        sc_d.collection.objects.link(ao_d)
+        ao_d.scale = Vector((arm_scale, arm_scale, arm_scale))
+        bpy.context.view_layer.objects.active = ao_d
+        ao_d.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        eb_d = ad_d.edit_bones
+        hip_d = eb_d.new("Hip")
+        hip_d.head = Vector((0.0, 0.0, 1.5)) / arm_scale
+        hip_d.tail = Vector((0.0, 0.0, 1.2)) / arm_scale
+        chain_names = []
+        for side, sx in (("L", -0.10), ("R", 0.10)):
+            root_b = eb_d.new(f"Root_{side}")
+            root_b.head = Vector((sx, 0.0, 1.2)) / arm_scale
+            root_b.tail = Vector((sx, 0.0, 1.0)) / arm_scale
+            root_b.parent = hip_d
+            root_b.use_connect = False
+            par = root_b
+            names_s = [root_b.name]
+            for seg in range(3):
+                bn = eb_d.new(f"Strand_{side}_{seg + 1}")
+                bn.head = Vector((sx, 0.0, 1.0 - seg * 0.2)) / arm_scale
+                bn.tail = Vector((sx, 0.0, 0.8 - seg * 0.2)) / arm_scale
+                bn.parent = par
+                bn.use_connect = True
+                par = bn
+                names_s.append(bn.name)
+            chain_names.append(names_s)
+        bpy.ops.object.mode_set(mode="POSE")
+        for names_s in chain_names:
+            bridge_e2e._select_pose_bones(ao_d, names_s)
+            assert bpy.ops.rbs.build_chain() == {"FINISHED"}
+        # Animate roots pulling apart from 0.20m to 0.70m (> 3x initial distance!)
+        for side, sign in (("L", -1.0), ("R", 1.0)):
+            pr = ao_d.pose.bones[f"Root_{side}"]
+            pr.location = Vector((0.0, 0.0, 0.0))
+            pr.keyframe_insert("location", frame=1)
+            pr.location = Vector((sign * 0.25 / arm_scale, 0.0, 0.0))
+            pr.keyframe_insert("location", frame=25)
+        sc_d.frame_set(1)
+        bpy.context.view_layer.update()
+        return sc_d, ao_d, chain_names
+
+    # 9a. Selecting TWO CHAIN ROOTS (Root_L, Root_R) in CHAIN_NUMBER mode auto-pairs all 3 child segments!
+    sc_d, ao_d, _ = _build_two_skirt_chains(1.0)
+    sc_d.rbs_settings.distance_limit_multiplier = 1.2
+    sc_d.rbs_settings.distance_limit_match_mode = "CHAIN_NUMBER"
+    bridge_e2e._select_pose_bones(ao_d, ["Root_L", "Root_R"])
+    assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+    from RigidBodySimulation.modules import core as core_mod
+    dlims = core_mod._armature_distance_limits_cached(ao_d)
+    assert len(dlims) == 3, f"Expected 3 auto-matched distance limits from roots, got {len(dlims)}"
+
+    # Reversed selection update in SELECTED_PAIR mode must update in-place without duplicating entries and keep original d0
+    d0_orig = dlims[0][4]
+    sc_d.rbs_settings.distance_limit_match_mode = "SELECTED_PAIR"
+    sc_d.rbs_settings.distance_limit_multiplier = 1.2
+    bridge_e2e._select_pose_bones(ao_d, ["Strand_R_1", "Strand_L_1"])
+    assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+    dlims_after = core_mod._armature_distance_limits_cached(ao_d)
+    assert len(dlims_after) == 3 and abs(dlims_after[0][4] - d0_orig) < 1e-5
+
+    # Validate .rbsb payload has zero errors and zero leaked DISTANCE_LINK bodies
+    dl_payload, dl_issues = ub.collect_armature_rbsb(bpy.context, ao_d, include_vanilla=True, pose_source="INITIAL")
+    dl_errors = [i for i in dl_issues if i["level"] == "ERROR"]
+    assert not dl_errors, f"Distance-limit .rbsb errors: {dl_errors}"
+    assert not any("DIST_LINK" in b["name"] for b in dl_payload["bodies"]), "DISTANCE_LINK leaked into .rbsb bodies!"
+    assert len(dl_payload["auxiliaryConstraints"]["distanceLimits"]) == 3
+
+    # Real GPU vs NumPy parity on the RBS chain + distance limits
+    dl_prob = gs.build_problem_from_rbsb(dl_payload)
+    s_np = gs.NumpyXpbdSolver(dl_prob)
+    s_gp = gs.create_xpbd_solver(dl_prob, prefer_gpu=True)
+    for _ in range(10):
+        s_np.step(1.0 / 30.0, substeps=10)
+        s_gp.step(1.0 / 30.0, substeps=10)
+    p_np, _ = s_np.read_poses()
+    p_gp, _ = s_gp.read_poses()
+    dl_parity_err = float(np.max(np.abs(p_np - p_gp)))
+    assert dl_parity_err < 1e-3, f"Distance-limit GPU/NumPy parity mismatch: {dl_parity_err:.6f}"
+    s_np.dispose()
+    s_gp.dispose()
+
+    # Check Bullet CPU max separation between Strand_L_3 and Strand_R_3 midpoints
+    d_max_expect = d0_orig * 1.2
+    b_l3 = bpy.data.objects["RBS_BODY_DistArm_Strand_L_3"]
+    b_r3 = bpy.data.objects["RBS_BODY_DistArm_Strand_R_3"]
+    sc_d.rbs_settings.solver_backend = "BULLET_CPU"
+    max_bullet_dist = 0.0
+    for f in range(1, 31):
+        sc_d.frame_set(f)
+        dg_d = bpy.context.evaluated_depsgraph_get()
+        p1 = b_l3.evaluated_get(dg_d).matrix_world.translation
+        p2 = b_r3.evaluated_get(dg_d).matrix_world.translation
+        max_bullet_dist = max(max_bullet_dist, float((p1 - p2).length))
+    assert max_bullet_dist <= d_max_expect * 1.04, (
+        f"Bullet CPU exceeded distance limit: {max_bullet_dist:.4f} > {d_max_expect:.4f}"
+    )
+
+    # Check XPBD GPU live preview + hot-update on multiplier change
+    sc_d.frame_set(1)
+    bpy.ops.rbs.reset_body_positions()
+    sc_d.rbs_settings.solver_backend = "XPBD_GPU"
+    assert gs._ACTIVE_SESSION is not None and len(gs._ACTIVE_SESSION.overlay_dist_body_ids) == 6
+    max_gpu_dist = 0.0
+    body_id_l3 = next(b["id"] for b in gs._ACTIVE_SESSION.payload["bodies"] if b["name"] == b_l3.name)
+    body_id_r3 = next(b["id"] for b in gs._ACTIVE_SESSION.payload["bodies"] if b["name"] == b_r3.name)
+    for f in range(1, 31):
+        sc_d.frame_set(f)
+        pos_s = gs._ACTIVE_SESSION.last_pos
+        max_gpu_dist = max(max_gpu_dist, float(np.linalg.norm(pos_s[body_id_l3] - pos_s[body_id_r3])))
+    assert max_gpu_dist <= d_max_expect * 1.04, (
+        f"XPBD GPU exceeded distance limit: {max_gpu_dist:.4f} > {d_max_expect:.4f}"
+    )
+
+    # Hot-update distance limit while XPBD_GPU is live: tighten Strand_L_3 <-> Strand_R_3 to 1.0x
+    sc_d.frame_set(1)
+    sc_d.rbs_settings.distance_limit_multiplier = 1.0
+    bridge_e2e._select_pose_bones(ao_d, ["Strand_L_3", "Strand_R_3"])
+    assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+    max_gpu_tight = 0.0
+    for f in range(1, 31):
+        sc_d.frame_set(f)
+        pos_s = gs._ACTIVE_SESSION.last_pos
+        max_gpu_tight = max(max_gpu_tight, float(np.linalg.norm(pos_s[body_id_l3] - pos_s[body_id_r3])))
+    assert max_gpu_tight <= d0_orig * 1.04, (
+        f"Live GPU hot-update failed to tighten to 1.0x: {max_gpu_tight:.4f} > {d0_orig:.4f}"
+    )
+    sc_d.rbs_settings.solver_backend = "BULLET_CPU"
+
+    # 9b. BODY <-> unsimulated bone (DISTANCE_ANCHOR) + GPU bake + remove
+    sc_u, ao_u, _ = _build_two_skirt_chains(1.0)
+    sc_u.rbs_settings.distance_limit_multiplier = 1.15
+    sc_u.rbs_settings.distance_limit_match_mode = "SELECTED_PAIR"
+    bridge_e2e._select_pose_bones(ao_u, ["Strand_L_2", "Hip"])
+    assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+    bake_u = gs.bake_gpu_xpbd_to_frames(bpy.context, ao_u, 1, 10, preroll=0, step=1, prefer_gpu=True)
+    assert bake_u["frames"] == 10 and bake_u["bones"] > 0
+    bridge_e2e._select_pose_bones(ao_u, ["Strand_L_2", "Hip"])
+    assert bpy.ops.rbs.remove_distance_limit_selected() == {"FINISHED"}
+    assert len(core_mod._armature_distance_limits_cached(ao_u)) == 0
+
+    # 9c. Multi-chain 4-root skirt ring (scrambled selection) with CHAIN_NUMBER + close_loop & symmetric remove
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    sc_r = bpy.context.scene
+    ad_r = bpy.data.armatures.new("RingArm")
+    ao_r = bpy.data.objects.new("RingArm", ad_r)
+    sc_r.collection.objects.link(ao_r)
+    bpy.context.view_layer.objects.active = ao_r
+    ao_r.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb_r = ad_r.edit_bones
+    hip_r = eb_r.new("Hip")
+    hip_r.head = Vector((0.0, 0.0, 1.5))
+    hip_r.tail = Vector((0.0, 0.0, 1.2))
+    ring_roots = []
+    ring_chains = []
+    for ci in range(4):
+        ang = ci * (math.pi * 0.5)
+        rx, ry = 0.2 * math.cos(ang), 0.2 * math.sin(ang)
+        rb = eb_r.new(f"Ring_{ci + 1}")
+        rb.head = Vector((rx, ry, 1.2))
+        rb.tail = Vector((rx, ry, 1.0))
+        rb.parent = hip_r
+        rb.use_connect = False
+        par = rb
+        ns = [rb.name]
+        for seg in range(2):
+            bn = eb_r.new(f"Ring_{ci + 1}_{seg + 1}")
+            bn.head = Vector((rx, ry, 1.0 - seg * 0.2))
+            bn.tail = Vector((rx, ry, 0.8 - seg * 0.2))
+            bn.parent = par
+            bn.use_connect = True
+            par = bn
+            ns.append(bn.name)
+        ring_roots.append(rb.name)
+        ring_chains.append(ns)
+    bpy.ops.object.mode_set(mode="POSE")
+    for ns in ring_chains:
+        bridge_e2e._select_pose_bones(ao_r, ns)
+        assert bpy.ops.rbs.build_chain() == {"FINISHED"}
+    sc_r.rbs_settings.distance_limit_match_mode = "CHAIN_NUMBER"
+    sc_r.rbs_settings.distance_limit_close_loop = True
+    sc_r.rbs_settings.distance_limit_multiplier = 1.25
+    # Select in scrambled order: Ring_3, Ring_1, Ring_4, Ring_2
+    bridge_e2e._select_pose_bones(ao_r, ["Ring_3", "Ring_1", "Ring_4", "Ring_2"])
+    assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+    rlims = core_mod._armature_distance_limits_cached(ao_r)
+    assert len(rlims) == 8, f"Expected 4 chain pairs x 2 segments = 8 limits, got {len(rlims)}"
+    # Verify loop edge Ring_1_1 <-> Ring_4_1 exists
+    r_pairs = {tuple(sorted((x[1], x[2]))) for x in rlims}
+    assert ("Ring_1_1", "Ring_4_1") in r_pairs and ("Ring_1_2", "Ring_4_2") in r_pairs
+    # Selecting 2 adjacent roots in CHAIN_NUMBER mode removes only the 2 limits between them
+    bridge_e2e._select_pose_bones(ao_r, ["Ring_1", "Ring_2"])
+    assert bpy.ops.rbs.remove_distance_limit_selected() == {"FINISHED"}
+    assert len(core_mod._armature_distance_limits_cached(ao_r)) == 6
+
+    # 9d. Offset-numbered chains: CHAIN_NUMBER pairs by digit (2 pairs), CHAIN_ORDER pairs by ordinal (2 pairs shifted)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    sc_o = bpy.context.scene
+    ad_o = bpy.data.armatures.new("OffArm")
+    ao_o = bpy.data.objects.new("OffArm", ad_o)
+    sc_o.collection.objects.link(ao_o)
+    bpy.context.view_layer.objects.active = ao_o
+    ao_o.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb_o = ad_o.edit_bones
+    hip_o = eb_o.new("Hip")
+    hip_o.head = Vector((0.0, 0.0, 1.5))
+    hip_o.tail = Vector((0.0, 0.0, 1.2))
+    for prefix, x, segs in (("OffA", -0.1, (2, 3)), ("OffB", 0.1, (1, 2, 3))):
+        rb = eb_o.new(f"Root_{prefix}")
+        rb.head = Vector((x, 0.0, 1.2))
+        rb.tail = Vector((x, 0.0, 1.0))
+        rb.parent = hip_o
+        rb.use_connect = False
+        par = rb
+        for i, sn in enumerate(segs):
+            bn = eb_o.new(f"{prefix}_{sn}")
+            bn.head = Vector((x, 0.0, 1.0 - i * 0.2))
+            bn.tail = Vector((x, 0.0, 0.8 - i * 0.2))
+            bn.parent = par
+            bn.use_connect = True
+            par = bn
+    bpy.ops.object.mode_set(mode="POSE")
+    bridge_e2e._select_pose_bones(ao_o, ["Root_OffA", "OffA_2", "OffA_3"])
+    assert bpy.ops.rbs.build_chain() == {"FINISHED"}
+    bridge_e2e._select_pose_bones(ao_o, ["Root_OffB", "OffB_1", "OffB_2", "OffB_3"])
+    assert bpy.ops.rbs.build_chain() == {"FINISHED"}
+    sc_o.rbs_settings.distance_limit_match_mode = "CHAIN_NUMBER"
+    sc_o.rbs_settings.distance_limit_close_loop = False
+    bridge_e2e._select_pose_bones(ao_o, ["Root_OffA", "Root_OffB"])
+    assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+    o_num = {tuple(sorted((x[1], x[2]))) for x in core_mod._armature_distance_limits_cached(ao_o)}
+    assert o_num == {("OffA_2", "OffB_2"), ("OffA_3", "OffB_3")}, f"Unexpected CHAIN_NUMBER pairs: {o_num}"
+    assert bpy.ops.rbs.remove_all_distance_limits() == {"FINISHED"}
+    sc_o.rbs_settings.distance_limit_match_mode = "CHAIN_ORDER"
+    bridge_e2e._select_pose_bones(ao_o, ["Root_OffA", "Root_OffB"])
+    assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+    o_ord = {tuple(sorted((x[1], x[2]))) for x in core_mod._armature_distance_limits_cached(ao_o)}
+    assert o_ord == {("OffA_2", "OffB_1"), ("OffA_3", "OffB_2")}, f"Unexpected CHAIN_ORDER pairs: {o_ord}"
+
+    # 9e. Spatial nearest-neighbor 8-chain elliptical skirt (non-numeric names, scrambled selection) + error cleanup
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    sc_e = bpy.context.scene
+    ad_e = bpy.data.armatures.new("EllipseSkirt")
+    ao_e = bpy.data.objects.new("EllipseSkirt", ad_e)
+    sc_e.collection.objects.link(ao_e)
+    bpy.context.view_layer.objects.active = ao_e
+    ao_e.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb_e = ad_e.edit_bones
+    hip_e = eb_e.new("Hip")
+    hip_e.head = Vector((0.0, 0.0, 1.5))
+    hip_e.tail = Vector((0.0, 0.0, 1.2))
+    ell_names = ["Front", "FrontL", "SideL", "BackL", "Back", "BackR", "SideR", "FrontR"]
+    ell_roots = []
+    ell_chains = []
+    for ci, ename in enumerate(ell_names):
+        ang = ci * (math.pi / 4.0)
+        rx, ry = 0.36 * math.cos(ang), 0.20 * math.sin(ang)
+        rb = eb_e.new(f"Skirt_{ename}")
+        rb.head = Vector((rx, ry, 1.2))
+        rb.tail = Vector((rx, ry, 1.0))
+        rb.parent = hip_e
+        rb.use_connect = False
+        par = rb
+        ns = [rb.name]
+        for seg in range(2):
+            bn = eb_e.new(f"Skirt_{ename}_seg{seg + 1}")
+            bn.head = Vector((rx, ry, 1.0 - seg * 0.2))
+            bn.tail = Vector((rx, ry, 0.8 - seg * 0.2))
+            bn.parent = par
+            bn.use_connect = True
+            par = bn
+            ns.append(bn.name)
+        ell_roots.append(rb.name)
+        ell_chains.append(ns)
+    bpy.ops.object.mode_set(mode="POSE")
+    for ns in ell_chains:
+        bridge_e2e._select_pose_bones(ao_e, ns)
+        assert bpy.ops.rbs.build_chain() == {"FINISHED"}
+    sc_e.rbs_settings.distance_limit_match_mode = "CHAIN_NEAREST"
+    sc_e.rbs_settings.distance_limit_neighbor_count = 2
+    sc_e.rbs_settings.distance_limit_multiplier = 1.2
+    scrambled_roots = [ell_roots[i] for i in (5, 0, 7, 2, 4, 1, 6, 3)]
+    bridge_e2e._select_pose_bones(ao_e, scrambled_roots)
+    assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+    elims = core_mod._armature_distance_limits_cached(ao_e)
+    assert len(elims) == 16, f"Expected 8 adjacent ellipse edges x 2 segs = 16 limits, got {len(elims)}"
+    expected_adj = {tuple(sorted((ell_names[i], ell_names[(i + 1) % 8]))) for i in range(8)}
+    for _did, ba, bb, _m, _d0, _dm, _mm, _dmin in elims:
+        ca_name = ba.split("_")[1]
+        cb_name = bb.split("_")[1]
+        assert tuple(sorted((ca_name, cb_name))) in expected_adj, f"Unexpected non-adjacent link: {ba} <-> {bb}"
+    # Verify GPU live preview runs cleanly on the 8-chain elliptical skirt ring
+    sc_e.rbs_settings.solver_backend = "XPBD_GPU"
+    assert gs._ACTIVE_SESSION is not None and len(gs._ACTIVE_SESSION.overlay_dist_body_ids) == 32
+    sc_e.frame_set(2)
+    sc_e.frame_set(3)
+    sc_e.rbs_settings.solver_backend = "BULLET_CPU"
+    # Verify error-correction workflow: click-select pair, delete pair, re-add with new multiplier
+    sample_ba, sample_bb = elims[0][1], elims[0][2]
+    assert bpy.ops.rbs.select_distance_limit_bones(bone_a=sample_ba, bone_b=sample_bb) == {"FINISHED"}
+    sel_after = set(core_mod._selected_bone_names(bpy.context, ao_e))
+    assert sel_after == {sample_ba, sample_bb}, f"Expected exact pair selected, got {sel_after}"
+    bridge_e2e._select_pose_bones(ao_e, ["Skirt_Front", "Skirt_FrontL"])
+    assert bpy.ops.rbs.remove_distance_limit_selected() == {"FINISHED"}
+    assert len(core_mod._armature_distance_limits_cached(ao_e)) == 14
+    sc_e.rbs_settings.distance_limit_multiplier = 1.5
+    bridge_e2e._select_pose_bones(ao_e, ["Skirt_Front", "Skirt_FrontL"])
+    assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+    elims_re = core_mod._armature_distance_limits_cached(ao_e)
+    assert len(elims_re) == 16
+    re_added = [e for e in elims_re if {e[1].split("_")[1], e[2].split("_")[1]} == {"Front", "FrontL"}]
+    assert len(re_added) == 2 and all(abs(e[3] - 1.5) < 1e-4 for e in re_added)
+
+    # 9d. Minimum distance limit (compression anti-overlap): Bullet CPU + XPBD GPU parity + live hot-update
+    sc_c, ao_c, _ = _build_two_skirt_chains(1.0)
+    # Override animation to push roots INWARD from 0.20m to 0.02m (0.1x initial distance!)
+    for side, sign in (("L", 1.0), ("R", -1.0)):
+        pr = ao_c.pose.bones[f"Root_{side}"]
+        pr.animation_data_clear() if hasattr(pr, "animation_data_clear") else None
+        pr.location = Vector((0.0, 0.0, 0.0))
+        pr.keyframe_insert("location", frame=1)
+        pr.location = Vector((sign * 0.09, 0.0, 0.0))
+        pr.keyframe_insert("location", frame=25)
+    sc_c.frame_set(1)
+    bpy.context.view_layer.update()
+    sc_c.rbs_settings.distance_limit_match_mode = "CHAIN_NUMBER"
+    sc_c.rbs_settings.distance_limit_multiplier = 1.20
+    sc_c.rbs_settings.distance_limit_min_multiplier = 0.50
+    bridge_e2e._select_pose_bones(ao_c, ["Root_L", "Root_R"])
+    assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+    clims = core_mod._armature_distance_limits_cached(ao_c)
+    assert len(clims) == 3
+    d0_c = clims[0][4]
+    dmin_expect = d0_c * 0.50
+    assert abs(clims[0][6] - 0.50) < 1e-5 and abs(clims[0][7] - dmin_expect) < 1e-5
+
+    c_payload, c_issues = ub.collect_armature_rbsb(bpy.context, ao_c, include_vanilla=True, pose_source="INITIAL")
+    assert not [i for i in c_issues if i["level"] == "ERROR"]
+    c_dl = c_payload["auxiliaryConstraints"]["distanceLimits"][0]
+    assert abs(c_dl["minMultiplier"] - 0.50) < 1e-5 and abs(c_dl["minDistance"] - dmin_expect) < 1e-5
+    assert c_dl.get("tailMinDistance", 0.0) > 0.0
+
+    # Bullet CPU compression floor check
+    bc_l3 = bpy.data.objects["RBS_BODY_DistArm_Strand_L_3"]
+    bc_r3 = bpy.data.objects["RBS_BODY_DistArm_Strand_R_3"]
+    sc_c.rbs_settings.solver_backend = "BULLET_CPU"
+    min_bullet_dist = 999.0
+    for f in range(1, 31):
+        sc_c.frame_set(f)
+        dg_c = bpy.context.evaluated_depsgraph_get()
+        p1 = bc_l3.evaluated_get(dg_c).matrix_world.translation
+        p2 = bc_r3.evaluated_get(dg_c).matrix_world.translation
+        min_bullet_dist = min(min_bullet_dist, float((p1 - p2).length))
+    assert min_bullet_dist >= dmin_expect * 0.94, (
+        f"Bullet CPU violated min distance limit: {min_bullet_dist:.4f} < {dmin_expect:.4f}"
+    )
+
+    # XPBD GPU vs NumPy parity under active compression + live preview + hot-update 0.50 -> 0.80
+    c_prob = gs.build_problem_from_rbsb(c_payload)
+    # Drive bodies inward kinematically so min-distance impulse activates on both backends
+    c_kin = c_prob.kin_target.reshape((c_prob.body_count, 4, 4)).copy()
+    for i_b, b_rec in enumerate(c_payload["bodies"]):
+        if b_rec["motionType"] != "DYNAMIC":
+            c_kin[i_b, 2, 0] *= 0.1
+    c_kin_flat = c_kin.reshape((-1, 4))
+    sc_np = gs.NumpyXpbdSolver(c_prob)
+    sc_gp = gs.create_xpbd_solver(c_prob, prefer_gpu=True)
+    sc_np.update_kinematics(c_kin_flat)
+    sc_gp.update_kinematics(c_kin_flat)
+    for _ in range(15):
+        sc_np.step(1.0 / 30.0, substeps=10)
+        sc_gp.step(1.0 / 30.0, substeps=10)
+    cp_np, _ = sc_np.read_poses()
+    cp_gp, _ = sc_gp.read_poses()
+    c_par_err = float(np.max(np.abs(cp_np - cp_gp)))
+    assert c_par_err < 5e-3, f"Min-distance GPU/NumPy parity diverged: {c_par_err:.6f}"
+    sc_np.dispose()
+    sc_gp.dispose()
+
+    sc_c.frame_set(1)
+    bpy.ops.rbs.reset_body_positions()
+    sc_c.rbs_settings.solver_backend = "XPBD_GPU"
+    cid_l3 = next(b["id"] for b in gs._ACTIVE_SESSION.payload["bodies"] if b["name"] == bc_l3.name)
+    cid_r3 = next(b["id"] for b in gs._ACTIVE_SESSION.payload["bodies"] if b["name"] == bc_r3.name)
+    min_gpu_dist = 999.0
+    for f in range(1, 31):
+        sc_c.frame_set(f)
+        pos_s = gs._ACTIVE_SESSION.last_pos
+        min_gpu_dist = min(min_gpu_dist, float(np.linalg.norm(pos_s[cid_l3] - pos_s[cid_r3])))
+    assert min_gpu_dist >= dmin_expect * 0.94, (
+        f"XPBD GPU violated min distance limit: {min_gpu_dist:.4f} < {dmin_expect:.4f}"
+    )
+
+    sc_c.frame_set(1)
+    sc_c.rbs_settings.distance_limit_match_mode = "SELECTED_PAIR"
+    sc_c.rbs_settings.distance_limit_min_multiplier = 0.80
+    bridge_e2e._select_pose_bones(ao_c, ["Strand_L_3", "Strand_R_3"])
+    assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+    min_gpu_wide = 999.0
+    for f in range(1, 31):
+        sc_c.frame_set(f)
+        pos_s = gs._ACTIVE_SESSION.last_pos
+        min_gpu_wide = min(min_gpu_wide, float(np.linalg.norm(pos_s[cid_l3] - pos_s[cid_r3])))
+    assert min_gpu_wide >= d0_c * 0.80 * 0.94, (
+        f"Live GPU hot-update failed to widen min limit to 0.80x: {min_gpu_wide:.4f} < {d0_c * 0.80:.4f}"
+    )
+    sc_c.rbs_settings.solver_backend = "BULLET_CPU"
+
+    # 10. Dynamic body <-> dynamic body collision (GPU vs NumPy parity + layer filter)
+    bb_payload = {
+        "worldSettings": {"gravity": [0.0, 0.0, 0.0]},
+        "bodies": [
+            {
+                "id": 0, "chainIndex": 0, "motionType": "DYNAMIC", "mass": 0.5,
+                "shape": {"type": "BOX", "halfExtents": [0.02, 0.06, 0.02], "radius": 0.02, "margin": 0.0},
+                "initialPosWorld": [0.0, 0.0, 1.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
+                "linearDamping": 0.0, "angularDamping": 0.0,
+                "collisionLayerMask": 1 << 19, "collisionCollideMask": 1 << 19,
+            },
+            {
+                "id": 1, "chainIndex": 1, "motionType": "DYNAMIC", "mass": 0.5,
+                "shape": {"type": "BOX", "halfExtents": [0.02, 0.06, 0.02], "radius": 0.02, "margin": 0.0},
+                "initialPosWorld": [0.03, 0.0, 1.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
+                "linearDamping": 0.0, "angularDamping": 0.0,
+                "collisionLayerMask": 1 << 19, "collisionCollideMask": 1 << 19,
+            },
+        ],
+        "colliders": [],
+        "joints": [],
+        "auxiliaryConstraints": {},
+    }
+    bb_prob = gs.build_problem_from_rbsb(bb_payload)
+    assert bb_prob.has_body_collisions is True
+    bb_np = gs.NumpyXpbdSolver(bb_prob)
+    bb_gp = gs.create_xpbd_solver(bb_prob, prefer_gpu=True)
+    for _ in range(6):
+        bb_np.step(1.0 / 60.0, substeps=10, joint_damping=False)
+        bb_gp.step(1.0 / 60.0, substeps=10, joint_damping=False)
+    bb_pnp, _ = bb_np.read_poses()
+    bb_pgp, _ = bb_gp.read_poses()
+    bb_sep = float(bb_pgp[1, 0] - bb_pgp[0, 0])
+    bb_par = float(np.max(np.abs(bb_pnp - bb_pgp)))
+    assert bb_sep > 0.038, f"Dynamic bodies did not separate: {bb_sep:.4f}"
+    assert bb_par < 1e-3, f"Body-body collision GPU/NumPy parity diverged: {bb_par:.6f}"
+    bb_np.dispose()
+    bb_gp.dispose()
+
+    # 11. Smart Apply Mesh Modifiers (no-plugin shape-key protection + plugin detection)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    sc_m = bpy.context.scene
+    ad_m = bpy.data.armatures.new("ModArm")
+    ao_m = bpy.data.objects.new("ModArm", ad_m)
+    sc_m.collection.objects.link(ao_m)
+    bpy.context.view_layer.objects.active = ao_m
+    ao_m.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bm = ad_m.edit_bones.new("Root")
+    bm.head = Vector((0.0, 0.0, 0.0))
+    bm.tail = Vector((0.0, 0.0, 1.0))
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    def _make_half_quad(name, with_sk=False):
+        md = bpy.data.meshes.new(name)
+        md.from_pydata([(0.1, 0.0, 0.0), (0.5, 0.0, 0.0), (0.5, 0.0, 0.5), (0.1, 0.0, 0.5)], [], [(0, 1, 2, 3)])
+        mo = bpy.data.objects.new(name, md)
+        sc_m.collection.objects.link(mo)
+        mo.parent = ao_m
+        mm = mo.modifiers.new("Mirror", "MIRROR")
+        mm.use_axis[0] = True
+        am = mo.modifiers.new("Armature", "ARMATURE")
+        am.object = ao_m
+        if with_sk:
+            mo.shape_key_add(name="Basis", from_mix=False)
+            sk_b = mo.shape_key_add(name="Blink", from_mix=False)
+            sk_b.data[1].co.z += 0.2
+        return mo
+
+    mesh_nosk = _make_half_quad("NoSK", with_sk=False)
+    mesh_sk = _make_half_quad("WithSK", with_sk=True)
+    assert len(mesh_nosk.data.vertices) == 4 and len(mesh_sk.data.vertices) == 4
+    bpy.context.view_layer.objects.active = ao_m
+    assert bpy.ops.rbs.apply_mesh_modifiers(apply_no_sk_only_when_missing_plugin=True) == {"FINISHED"}
+    assert len(mesh_nosk.data.vertices) == 8, "No-SK mesh MIRROR should be applied (4->8 verts)"
+    assert [m.type for m in mesh_nosk.modifiers] == ["ARMATURE"], "ARMATURE modifier must be preserved on NoSK"
+    assert len(mesh_sk.data.vertices) == 4, "SK mesh must be preserved untouched when plugin is missing"
+    assert [m.type for m in mesh_sk.modifiers] == ["MIRROR", "ARMATURE"], "SK mesh modifiers must stay intact"
+    assert len(mesh_sk.data.shape_keys.key_blocks) == 2, "Shape keys must stay intact"
+
+    # 12. Full-addon UI icon + undefined-global audit + _draw_viewport_toolbar smoke test
+    import ast
+    import builtins
+    import glob
+    import importlib
+    import os
+
+    valid_icons = set(bpy.types.UILayout.bl_rna.functions["operator"].parameters["icon"].enum_items.keys())
+    mod_dir = os.path.join(os.path.dirname(mod.__file__), "modules")
+    builtin_names = set(dir(builtins))
+    bad_icons = []
+    undef_names = []
+
+    def _collect_local_defs(node):
+        names = set()
+        for n in ast.walk(node):
+            if isinstance(n, ast.arg):
+                names.add(n.arg)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                names.add(n.id)
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if n is not node:
+                    names.add(n.name)
+            elif isinstance(n, ast.ExceptHandler) and n.name:
+                names.add(n.name)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                for a in n.names:
+                    names.add(a.asname or a.name.split(".")[0])
+        return names
+
+    for path in sorted(glob.glob(os.path.join(mod_dir, "*.py"))):
+        mod_name = os.path.splitext(os.path.basename(path))[0]
+        if mod_name == "__init__":
+            continue
+        submod = importlib.import_module(f"{mod.__name__}.modules.{mod_name}")
+        mod_globals = set(vars(submod).keys()) | builtin_names
+        with open(path, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=path)
+
+        for n in ast.walk(tree):
+            if isinstance(n, ast.keyword) and n.arg == "icon":
+                val = n.value
+                candidates = []
+                if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                    candidates.append(val.value)
+                elif isinstance(val, ast.IfExp):
+                    for br in (val.body, val.orelse):
+                        if isinstance(br, ast.Constant) and isinstance(br.value, str):
+                            candidates.append(br.value)
+                for c in candidates:
+                    if c not in valid_icons:
+                        bad_icons.append((mod_name, getattr(val, "lineno", 0), c))
+
+        def _walk_scope(node, enclosing):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                local = enclosing | _collect_local_defs(node)
+                for stmt in node.body:
+                    _walk_scope(stmt, local)
+                return
+            if isinstance(node, ast.ClassDef):
+                local = enclosing | {node.name}
+                for stmt in node.body:
+                    _walk_scope(stmt, local)
+                return
+            if isinstance(node, ast.Lambda):
+                local = enclosing | {a.arg for a in node.args.args}
+                _walk_scope(node.body, local)
+                return
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                comp_local = set(enclosing)
+                for g in node.generators:
+                    _walk_scope(g.iter, comp_local)
+                    for t in ast.walk(g.target):
+                        if isinstance(t, ast.Name):
+                            comp_local.add(t.id)
+                    for cond in g.ifs:
+                        _walk_scope(cond, comp_local)
+                if isinstance(node, ast.DictComp):
+                    _walk_scope(node.key, comp_local)
+                    _walk_scope(node.value, comp_local)
+                else:
+                    _walk_scope(node.elt, comp_local)
+                return
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                if node.id not in enclosing and node.id not in mod_globals:
+                    undef_names.append((mod_name, node.lineno, node.id))
+                return
+            for ch in ast.iter_child_nodes(node):
+                _walk_scope(ch, enclosing)
+
+        for stmt in tree.body:
+            _walk_scope(stmt, set())
+
+    assert bad_icons == [], f"Invalid UI icon names found: {sorted(set(bad_icons))}"
+    assert undef_names == [], f"Undefined global names found: {sorted(set(undef_names))}"
+
+    class _RecItem:
+        pass
+
+    class _RecLayout:
+        def __init__(self, ops_log, props_log):
+            self.ops_log = ops_log
+            self.props_log = props_log
+            self.enabled = True
+            self.alert = False
+            self.scale_x = 1.0
+            self.alignment = "EXPAND"
+
+        def _child(self):
+            return _RecLayout(self.ops_log, self.props_log)
+
+        def box(self, *a, **kw):
+            return self._child()
+
+        def column(self, *a, **kw):
+            return self._child()
+
+        def row(self, *a, **kw):
+            return self._child()
+
+        def split(self, *a, **kw):
+            return self._child()
+
+        def label(self, *a, **kw):
+            return _RecItem()
+
+        def separator(self, *a, **kw):
+            return None
+
+        def operator(self, op_id, *a, **kw):
+            self.ops_log.append((op_id, self.enabled))
+            return _RecItem()
+
+        def prop(self, data, prop_name, *a, **kw):
+            self.props_log.append((prop_name, self.enabled))
+            return _RecItem()
+
+    bpy.context.view_layer.update()
+    panel_mod = importlib.import_module(f"{mod.__name__}.modules.panel")
+    ops_log, props_log = [], []
+    rec = _RecLayout(ops_log, props_log)
+    panel_mod._draw_viewport_toolbar(rec, bpy.context, ao_m, sc_m.rbs_settings, False)
+    emitted_ops = {op_id: en for op_id, en in ops_log}
+    emitted_props = {p_name: en for p_name, en in props_log}
+    for req_op in (
+        "rbs.toggle_body_proxies",
+        "rbs.toggle_colliders",
+        "rbs.optimize_baked_preview",
+        "rbs.apply_mesh_modifiers",
+    ):
+        assert req_op in emitted_ops, f"Toolbar missing operator {req_op}; got {ops_log}"
+    assert "show_distance_limit_lines" in emitted_props, f"Toolbar missing lines toggle; got {props_log}"
+    assert emitted_ops["rbs.apply_mesh_modifiers"] is True, "Apply Mods button must be enabled when MIRROR modifier exists"
 
     print(
         f"GPU_SOLVER_E2E_OK Blender={bpy.app.version_string} backend={('XPBD_GPU' if has_gpu else 'NUMPY_CPU')} "
         f"ff_err={ff_err:.5f}m parity=({parity_msg}) bench=({bench_msg}) baked_keys=15 "
-        f"cont=(rest={dr_rest:.1f}d,f100={dr_nr:.1f}d,skirt={dr_sk1:.1f}d/mmd={dr_skm:.1f}d,ov={dr_ov:.1f}d,loop={dr_lp:.1f}d)"
+        f"cont=(rest={dr_rest:.1f}d,f100={dr_nr:.1f}d,skirt={dr_sk1:.1f}d/mmd={dr_skm:.1f}d,ov={dr_ov:.1f}d,loop={dr_lp:.1f}d) "
+        f"dist=(bullet={max_bullet_dist:.3f}/{d_max_expect:.3f}m,gpu={max_gpu_dist:.3f}/{d_max_expect:.3f}m,tight={max_gpu_tight:.3f}m,parity={dl_parity_err:.5f}) "
+        f"mindist=(bullet={min_bullet_dist:.3f}/{dmin_expect:.3f}m,gpu={min_gpu_dist:.3f}/{dmin_expect:.3f}m,wide={min_gpu_wide:.3f}m,parity={c_par_err:.5f}) "
+        f"bodycol=(sep={bb_sep:.4f}m,parity={bb_par:.5f})"
     )
     mod.unregister()
 

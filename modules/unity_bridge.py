@@ -21,7 +21,7 @@ from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 
 RBSB_SCHEMA_VERSION = "1.0.0"
-RBSB_PLUGIN_VERSION = "1.3.2"
+RBSB_PLUGIN_VERSION = "2.0.0"
 RBSB_BINARY_MAGIC = b"RBSB"
 RBSB_BINARY_VERSION = 1
 
@@ -357,6 +357,19 @@ def validate_rig_payload(payload, extra_issues=None):
         if joint.get("bodyAId") == joint.get("bodyBId"):
             report("ERROR", "SELF_JOINT", f"Joint '{jname}' connects a body to itself.", jname)
 
+    for dl in (payload.get("auxiliaryConstraints") or {}).get("distanceLimits", ()) or ():
+        dl_name = dl.get("name", "")
+        for key in ("bodyAId", "bodyBId"):
+            if dl.get(key) not in body_ids:
+                report(
+                    "ERROR",
+                    "DANGLING_DISTANCE_LIMIT_BODY",
+                    f"Distance limit '{dl_name}' references missing {key}={dl.get(key)}",
+                    dl_name,
+                )
+        if dl.get("bodyAId") == dl.get("bodyBId"):
+            report("ERROR", "SELF_DISTANCE_LIMIT", f"Distance limit '{dl_name}' connects a body to itself.", dl_name)
+
     chain_masses = {}
     for body in bodies:
         if body.get("motionType") != "DYNAMIC":
@@ -577,6 +590,10 @@ if bpy is not None:
             self.active = context.view_layer.objects.active
             self.mode = getattr(self.active, "mode", "OBJECT") if self.active is not None else "OBJECT"
             self.selected = [obj for obj in context.selected_objects]
+            self.rbw = getattr(context.scene, "rigidbody_world", None)
+            self.rbw_enabled = bool(self.rbw.enabled) if self.rbw is not None else None
+            self.excluded_layer_cols = []
+            self._follow_ctx = None
             self.mutes = []
             if armature.pose is not None:
                 for pb in armature.pose.bones:
@@ -588,10 +605,51 @@ if bpy is not None:
             for con, _orig in self.mutes:
                 con.mute = bool(muted)
 
+        def disable_rigidbody_world(self):
+            """Pause Bullet stepping and exclude RBS_Physics from depsgraph during multi-frame export."""
+            if self.rbw is not None:
+                try:
+                    self.rbw.enabled = False
+                except (AttributeError, ReferenceError, RuntimeError):
+                    pass
+            root_lc = getattr(self.context.view_layer, "layer_collection", None)
+            if root_lc is not None:
+                stack = [root_lc]
+                while stack:
+                    lc = stack.pop()
+                    if lc.collection.name == ROOT_COLLECTION:
+                        if not lc.exclude:
+                            self.excluded_layer_cols.append((lc, False))
+                            lc.exclude = True
+                        continue
+                    stack.extend(lc.children)
+
         def __enter__(self):
+            try:
+                from .core import _suspend_follow_handlers
+                self._follow_ctx = _suspend_follow_handlers()
+                self._follow_ctx.__enter__()
+            except Exception:
+                self._follow_ctx = None
             return self
 
         def __exit__(self, *exc):
+            if self._follow_ctx is not None:
+                try:
+                    self._follow_ctx.__exit__(*exc)
+                finally:
+                    self._follow_ctx = None
+            for lc, orig_exclude in reversed(self.excluded_layer_cols):
+                try:
+                    lc.exclude = orig_exclude
+                except (AttributeError, ReferenceError, RuntimeError):
+                    pass
+            self.excluded_layer_cols.clear()
+            if self.rbw is not None and self.rbw_enabled is not None:
+                try:
+                    self.rbw.enabled = self.rbw_enabled
+                except (AttributeError, ReferenceError, RuntimeError):
+                    pass
             for con, orig_mute in self.mutes:
                 try:
                     con.mute = orig_mute
@@ -882,6 +940,21 @@ if bpy is not None:
             }
         return {"kind": "NONE", "bodyId": -1, "boneIndex": -1, "headTail": 0.0, "localOffset": [0.0, 0.0, 0.0]}
 
+    def _resolve_damped_follow_body_id(target_obj, body_obj_to_id):
+        if target_obj is None:
+            return -1
+        bid = body_obj_to_id.get(target_obj, -1)
+        if bid >= 0:
+            return bid
+        src_name = target_obj.get("rbs_source_body")
+        if src_name:
+            cand = bpy.data.objects.get(str(src_name))
+            if cand in body_obj_to_id:
+                return body_obj_to_id[cand]
+        if target_obj.parent in body_obj_to_id:
+            return body_obj_to_id[target_obj.parent]
+        return -1
+
     def collect_armature_rbsb(
         context,
         armature,
@@ -986,9 +1059,12 @@ if bpy is not None:
 
             # 2. Partition RBS objects owned by this armature
             rbs_anchors = []
+            rbs_distance_anchors = []
             rbs_bodies = []
             rbs_colliders = []
             rbs_joints = []
+            rbs_distance_sliders = []
+            rbs_distance_points = {}
             rbs_owned_set = set()
 
             for obj in sorted(bpy.data.objects, key=lambda o: o.name):
@@ -1000,12 +1076,22 @@ if bpy is not None:
                 rbs_owned_set.add(obj)
                 if kind == "ANCHOR":
                     rbs_anchors.append(obj)
+                elif kind == "DISTANCE_ANCHOR":
+                    rbs_distance_anchors.append(obj)
                 elif kind == "BODY":
                     rbs_bodies.append(obj)
                 elif kind == "COLLIDER":
                     rbs_colliders.append(obj)
                 elif kind == "CONSTRAINT" and obj.rigid_body_constraint is not None:
                     rbs_joints.append(obj)
+                elif kind == "DISTANCE_CONSTRAINT" and obj.rigid_body_constraint is not None:
+                    role = str(obj.get("rbs_dist_role", "") or "")
+                    if role == "SLIDER_LIMIT":
+                        rbs_distance_sliders.append(obj)
+                    elif role == "ANCHOR_POINT":
+                        did = str(obj.get("rbs_dist_id", "") or "")
+                        if did:
+                            rbs_distance_points[did] = obj
 
             # 3. Build chains registry from rbs_chain_id
             chain_id_to_idx = {}
@@ -1154,6 +1240,8 @@ if bpy is not None:
 
             for anc in rbs_anchors:
                 _add_body(anc, "ANCHOR", "KINEMATIC", is_rbs_body=False)
+            for danc in rbs_distance_anchors:
+                _add_body(danc, "ANCHOR", "KINEMATIC", is_rbs_body=False)
             for body in sorted(rbs_bodies, key=lambda o: (str(o.get("rbs_chain_id", "")), int(o.get("rbs_chain_index", 0) or 0), o.name)):
                 _add_body(body, "BODY", "DYNAMIC", is_rbs_body=True)
 
@@ -1282,6 +1370,70 @@ if bpy is not None:
                 if rec["disableCollision"] and id_a != id_b:
                     ignore_set.add((min(id_a, id_b), max(id_a, id_b)))
 
+            # 7b. Collect two-bone distance limits
+            distance_limits_out = []
+            tail_guard_on = bool(getattr(settings, "distance_limit_tail_guard", True)) if settings is not None else True
+            for sl in rbs_distance_sliders:
+                did = str(sl.get("rbs_dist_id", "") or "")
+                ep_a_name = str(sl.get("rbs_endpoint_a", "") or "")
+                ep_b_name = str(sl.get("rbs_endpoint_b", "") or "")
+                obj_a = bpy.data.objects.get(ep_a_name) if ep_a_name else None
+                if obj_a is None and did in rbs_distance_points:
+                    obj_a = rbs_distance_points[did].rigid_body_constraint.object1
+                obj_b = sl.rigid_body_constraint.object2
+                if obj_b is None and ep_b_name:
+                    obj_b = bpy.data.objects.get(ep_b_name)
+                if obj_a not in body_obj_to_id or obj_b not in body_obj_to_id or obj_a == obj_b:
+                    continue
+                ba = str(sl.get("rbs_bone_a", "") or "")
+                bb = str(sl.get("rbs_bone_b", "") or "")
+                id_a = body_obj_to_id[obj_a]
+                id_b = body_obj_to_id[obj_b]
+                mult = max(float(sl.get("rbs_dist_multiplier", 1.2)), 0.1)
+                min_mult = max(0.0, min(float(sl.get("rbs_dist_min_multiplier", 0.0)), mult))
+                init_d = max(float(sl.get("rbs_initial_distance", 0.0)), 0.0)
+                max_d = max(float(sl.get("rbs_max_distance", 0.0)), 0.0)
+                min_d = min(max(float(sl.get("rbs_min_distance", init_d * min_mult)), 0.0), max_d)
+                rec = {
+                    "id": len(distance_limits_out),
+                    "name": sl.name,
+                    "distId": did,
+                    "boneAName": ba,
+                    "boneBName": bb,
+                    "boneAIndex": bone_name_to_idx.get(ba, -1),
+                    "boneBIndex": bone_name_to_idx.get(bb, -1),
+                    "bodyAId": id_a,
+                    "bodyBId": id_b,
+                    "localAnchorA": [0.0, 0.0, 0.0],
+                    "localAnchorB": [0.0, 0.0, 0.0],
+                    "initialDistance": init_d,
+                    "multiplier": mult,
+                    "minMultiplier": min_mult,
+                    "maxDistance": max_d,
+                    "minDistance": min_d,
+                    "compliance": 0.0,
+                }
+                if (
+                    tail_guard_on
+                    and obj_a.get("rbs_kind") == "BODY"
+                    and obj_b.get("rbs_kind") == "BODY"
+                ):
+                    bi_a = bone_name_to_idx.get(ba, -1)
+                    bi_b = bone_name_to_idx.get(bb, -1)
+                    if bi_a >= 0 and bi_b >= 0:
+                        tail_a_w = ref_bone_mats[bi_a] @ Vector((0.0, float(ordered_bones[bi_a].length), 0.0))
+                        tail_b_w = ref_bone_mats[bi_b] @ Vector((0.0, float(ordered_bones[bi_b].length), 0.0))
+                        la_tail = body_world_mats[id_a].inverted_safe() @ tail_a_w
+                        lb_tail = body_world_mats[id_b].inverted_safe() @ tail_b_w
+                        d_tail0 = (tail_b_w - tail_a_w).length
+                        if d_tail0 > 1e-4 and (la_tail.length > 1e-4 or lb_tail.length > 1e-4):
+                            rec["tailAnchorA"] = _vec3_list(la_tail)
+                            rec["tailAnchorB"] = _vec3_list(lb_tail)
+                            rec["tailInitialDistance"] = float(d_tail0)
+                            rec["tailMaxDistance"] = float(d_tail0 * mult)
+                            rec["tailMinDistance"] = float(d_tail0 * min_mult)
+                distance_limits_out.append(rec)
+
             # 8. Collect boneDrivers & auxiliary constraints
             bone_drivers_out = []
             rot_transfers = []
@@ -1295,10 +1447,15 @@ if bpy is not None:
                     sim_loc = pb.constraints.get(f"{PREFIX}SIMULATION_LOCATION")
                     sim_rot = pb.constraints.get(f"{PREFIX}SIMULATION_ROTATION")
                     sim_lim = pb.constraints.get(SIMULATION_LIMIT_ROTATION_NAME)
-                    damped_con = next(
-                        (c for c in pb.constraints if c.type == "DAMPED_TRACK" and c.name.startswith(DAMPED_FOLLOW_PREFIX)),
-                        None,
-                    )
+                    damped_con = None
+                    damped_bid = -1
+                    for c in pb.constraints:
+                        if c.type == "DAMPED_TRACK" and c.name.startswith(DAMPED_FOLLOW_PREFIX):
+                            cand_bid = _resolve_damped_follow_body_id(getattr(c, "target", None), body_obj_to_id)
+                            if cand_bid >= 0:
+                                damped_con = c
+                                damped_bid = cand_bid
+                                break
 
                     clamp_dict = {"enabled": False, "maxSwingRad": 0.0, "maxTwistRad": 0.0}
                     if sim_lim is not None and not sim_lim.mute:
@@ -1308,7 +1465,6 @@ if bpy is not None:
                             "maxTwistRad": float(max(abs(sim_lim.min_y), abs(sim_lim.max_y))),
                         }
 
-                    damped_bid = body_obj_to_id.get(damped_con.target, -1) if (damped_con is not None and damped_con.target is not None) else -1
                     damped_inf = float(damped_con.influence) if damped_con is not None else 0.0
 
                     if sim_loc is not None or sim_rot is not None:
@@ -1478,6 +1634,7 @@ if bpy is not None:
                 "auxiliaryConstraints": {
                     "rotationTransfers": rot_transfers,
                     "ikChains": ik_chains,
+                    "distanceLimits": distance_limits_out,
                 },
                 "binaryPayload": {
                     "enabled": False,
@@ -1504,54 +1661,102 @@ if bpy is not None:
                 objs.append(obj)
         return objs
 
-    def export_linked_model(context, armature, out_path, model_format="GLB", export_animations=True):
-        """Export ``armature`` and its meshes as GLB or FBX, excluding RBS proxies."""
-        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    def export_linked_model(
+        context,
+        armature,
+        out_path,
+        model_format="GLB",
+        export_animations=True,
+        material_mode="TEXTURE_OR_BAKE",
+        texture_dir="",
+        bake_resolution=2048,
+        bake_margin=8,
+        bake_type="AUTO",
+        embed_textures=False,
+        material_report_out=None,
+    ):
+        """Export ``armature`` and its meshes as GLB or FBX, excluding RBS proxies.
+
+        When ``material_mode != 'KEEP_ORIGINAL'``, temporarily replaces mesh shaders
+        with clean white-tinted ``Image Texture -> Principled BSDF`` materials
+        (preferring existing textures and optionally auto-baking procedural shaders
+        via Cycles) and restores the original ``.blend`` materials immediately after.
+        """
+        from .unity_materials import MaterialExportContext
+
+        out_dir = os.path.dirname(os.path.abspath(out_path))
+        os.makedirs(out_dir, exist_ok=True)
         with _SceneExportSnapshot(context, armature) as snap:
             snap.mute_simulation_constraints(True)
+            snap.disable_rigidbody_world()
             context.view_layer.update()
             try:
                 if context.view_layer.objects.active is not None and context.view_layer.objects.active.mode != "OBJECT":
                     bpy.ops.object.mode_set(mode="OBJECT")
             except (RuntimeError, TypeError):
                 pass
-            for obj in list(context.selected_objects):
-                obj.select_set(False)
-            for obj in _collect_exportable_rig_objects(context, armature):
-                obj.select_set(True)
-            context.view_layer.objects.active = armature
+            export_objs = _collect_exportable_rig_objects(context, armature)
+            mesh_objs = [o for o in export_objs if o.type == "MESH"]
 
-            fmt = str(model_format).upper()
-            if fmt in {"GLB", "GLTF"}:
-                op = bpy.ops.export_scene.gltf
-                rna_props = {p.identifier for p in op.get_rna_type().properties}
-                desired = {
-                    "filepath": os.fspath(out_path),
-                    "export_format": "GLB",
-                    "use_selection": True,
-                    "export_yup": True,
-                    "export_apply": False,
-                    "export_def_bones": False,
-                    "export_skins": True,
-                    "export_animations": bool(export_animations),
-                }
-            elif fmt == "FBX":
-                op = bpy.ops.export_scene.fbx
-                rna_props = {p.identifier for p in op.get_rna_type().properties}
-                desired = {
-                    "filepath": os.fspath(out_path),
-                    "use_selection": True,
-                    "add_leaf_bones": False,
-                    "bake_anim": bool(export_animations),
-                    "bake_anim_use_all_bones": bool(export_animations),
-                    "apply_scale_options": "FBX_SCALE_ALL",
-                    "object_types": {"ARMATURE", "MESH"},
-                }
-            else:
-                raise ValueError(f"Unsupported model format: {model_format!r}")
+            with MaterialExportContext(
+                context,
+                mesh_objs,
+                out_dir=out_dir,
+                material_mode=material_mode,
+                texture_dir=texture_dir,
+                bake_resolution=bake_resolution,
+                bake_margin=bake_margin,
+                bake_type=bake_type,
+            ) as mat_ctx:
+                for obj in list(context.selected_objects):
+                    obj.select_set(False)
+                for obj in export_objs:
+                    obj.select_set(True)
+                context.view_layer.objects.active = armature
+                context.view_layer.update()
 
-            kwargs = {k: v for k, v in desired.items() if k in rna_props}
-            op(**kwargs)
+                fmt = str(model_format).upper()
+                if fmt in {"GLB", "GLTF"}:
+                    op = bpy.ops.export_scene.gltf
+                    rna_props = {p.identifier for p in op.get_rna_type().properties}
+                    desired = {
+                        "filepath": os.fspath(out_path),
+                        "export_format": "GLB",
+                        "use_selection": True,
+                        "export_yup": True,
+                        "export_apply": False,
+                        "export_def_bones": False,
+                        "export_skins": True,
+                        "export_materials": "EXPORT",
+                        "export_animations": bool(export_animations),
+                    }
+                elif fmt == "FBX":
+                    op = bpy.ops.export_scene.fbx
+                    rna_props = {p.identifier for p in op.get_rna_type().properties}
+                    desired = {
+                        "filepath": os.fspath(out_path),
+                        "use_selection": True,
+                        "use_mesh_modifiers": True,
+                        "add_leaf_bones": False,
+                        "bake_anim": bool(export_animations),
+                        "bake_anim_use_all_bones": bool(export_animations),
+                        "bake_anim_use_nla_strips": False,
+                        "bake_anim_use_all_actions": False,
+                        "bake_anim_simplify_factor": 1.0,
+                        "apply_scale_options": "FBX_SCALE_ALL",
+                        "object_types": {"ARMATURE", "MESH"},
+                        "path_mode": "COPY" if embed_textures else "RELATIVE",
+                        "embed_textures": bool(embed_textures),
+                    }
+                else:
+                    raise ValueError(f"Unsupported model format: {model_format!r}")
+
+                kwargs = {k: v for k, v in desired.items() if k in rna_props}
+                op(**kwargs)
+
+                if isinstance(material_report_out, dict):
+                    material_report_out["materials"] = list(mat_ctx.manifest)
+                    material_report_out["issues"] = list(mat_ctx.issues)
 
         return _file_sha256(out_path)
 
@@ -1567,6 +1772,12 @@ if bpy is not None:
         export_animations=True,
         pose_source="INITIAL",
         binary_threshold=2000,
+        material_mode="TEXTURE_OR_BAKE",
+        texture_dir="",
+        bake_resolution=2048,
+        bake_margin=8,
+        bake_type="AUTO",
+        embed_textures=False,
     ):
         """Export ``<name>.rbsb`` (UTF-8 JSON), optional ``.rbsb.bin``, and model."""
         resolved_dir = bpy.path.abspath(out_dir) if out_dir else ""
@@ -1586,12 +1797,24 @@ if bpy is not None:
         model_path = ""
         model_rel = ""
         model_sha = ""
+        mat_report = {}
         if do_model:
             ext = ".glb" if fmt in {"GLB", "GLTF"} else ".fbx"
             model_rel = clean_name + ext
             model_path = os.path.join(resolved_dir, model_rel)
             model_sha = export_linked_model(
-                context, armature, model_path, model_format=fmt, export_animations=export_animations
+                context,
+                armature,
+                model_path,
+                model_format=fmt,
+                export_animations=export_animations,
+                material_mode=material_mode,
+                texture_dir=texture_dir,
+                bake_resolution=bake_resolution,
+                bake_margin=bake_margin,
+                bake_type=bake_type,
+                embed_textures=embed_textures,
+                material_report_out=mat_report,
             )
 
         payload, issues = collect_armature_rbsb(
@@ -1604,6 +1827,10 @@ if bpy is not None:
             model_format=fmt if do_model else "NONE",
             linked_model_sha256=model_sha,
         )
+        if mat_report.get("materials"):
+            payload["materials"] = mat_report["materials"]
+        if mat_report.get("issues"):
+            issues.extend(mat_report["issues"])
 
         record_total = len(payload["bodies"]) + len(payload["colliders"]) + len(payload["joints"])
         binary_path = ""
@@ -1626,6 +1853,7 @@ if bpy is not None:
             "rbsbPath": rbsb_path,
             "binaryPath": binary_path,
             "modelPath": model_path,
+            "materials": mat_report.get("materials", []),
             "issues": issues,
             "counts": {
                 "bones": len(payload["skeleton"]["bones"]),
@@ -1634,6 +1862,7 @@ if bpy is not None:
                 "colliders": len(payload["colliders"]),
                 "joints": len(payload["joints"]),
                 "boneDrivers": len(payload["boneDrivers"]),
+                "materials": len(mat_report.get("materials", [])),
             },
         }
 
@@ -1699,12 +1928,19 @@ if bpy is not None:
                 export_animations=bool(settings.unity_export_animations),
                 pose_source=str(settings.unity_pose_source),
                 binary_threshold=int(settings.unity_binary_threshold),
+                material_mode=str(getattr(settings, "unity_material_mode", "TEXTURE_OR_BAKE")),
+                texture_dir=str(getattr(settings, "unity_texture_dir", "")),
+                bake_resolution=int(getattr(settings, "unity_bake_resolution", "2048")),
+                bake_margin=int(getattr(settings, "unity_bake_margin", 8)),
+                bake_type=str(getattr(settings, "unity_bake_type", "AUTO")),
+                embed_textures=bool(getattr(settings, "unity_embed_textures", False)),
             )
             c = result["counts"]
+            mat_tag = f"/{c['materials']}M" if c.get("materials", 0) > 0 else ""
             errors, warnings = _store_report_on_settings(
                 settings,
                 result["issues"],
-                f"{c['bodies']}B/{c['colliders']}C/{c['joints']}J",
+                f"{c['bodies']}B/{c['colliders']}C/{c['joints']}J{mat_tag}",
             )
             settings.unity_last_export_path = result["rbsbPath"]
             level = "WARNING" if (errors or warnings) else "INFO"
@@ -1718,3 +1954,55 @@ if bpy is not None:
 
         def execute(self, context):
             return bpy.ops.rbs.export_unity_bridge(export_model=False)
+
+    class AYARBS_OT_convert_unity_materials(bpy.types.Operator):
+        bl_idname = "rbs.convert_unity_materials"
+        bl_label = "Bake / Convert to Unity Texture Materials"
+        bl_description = (
+            "Replace meshes' Blender shaders in-scene with clean white-tinted "
+            "Image Texture -> Principled BSDF materials (supports existing textures "
+            "and Cycles auto-baking; undoable with Ctrl+Z)"
+        )
+        bl_options = {"REGISTER", "UNDO"}
+
+        def execute(self, context):
+            from .unity_materials import convert_rig_materials_in_scene
+
+            arm = resolve_target_armature(context)
+            if arm is None:
+                self.report({"ERROR"}, _ui_text(context, "请先选中骨架或其关联网格。", "Select an armature or linked mesh first."))
+                return {"CANCELLED"}
+            settings = context.scene.rbs_settings
+            out_dir = bpy.path.abspath(settings.unity_export_dir) if settings.unity_export_dir else ""
+            if not out_dir:
+                blend_dir = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else tempfile.gettempdir()
+                out_dir = os.path.join(blend_dir, "RbsUnityExport")
+            mesh_objs = [o for o in _collect_exportable_rig_objects(context, arm) if o.type == "MESH"]
+            if not mesh_objs:
+                self.report({"WARNING"}, _ui_text(context, "未找到关联网格。", "No linked meshes found."))
+                return {"CANCELLED"}
+            with _SceneExportSnapshot(context, arm) as snap:
+                snap.mute_simulation_constraints(True)
+                snap.disable_rigidbody_world()
+                manifest, issues = convert_rig_materials_in_scene(
+                    context,
+                    mesh_objs,
+                    out_dir=out_dir,
+                    material_mode=str(getattr(settings, "unity_material_mode", "TEXTURE_OR_BAKE")),
+                    texture_dir=str(getattr(settings, "unity_texture_dir", "")),
+                    bake_resolution=int(getattr(settings, "unity_bake_resolution", "2048")),
+                    bake_margin=int(getattr(settings, "unity_bake_margin", 8)),
+                    bake_type=str(getattr(settings, "unity_bake_type", "AUTO")),
+                )
+            baked_n = sum(1 for m in manifest if m.get("source") == "BAKED")
+            tex_n = sum(1 for m in manifest if m.get("baseColorTexture"))
+            level = "WARNING" if issues else "INFO"
+            self.report(
+                {level},
+                _ui_text(
+                    context,
+                    f"已转换 {len(manifest)} 个 Unity 贴图材质（含贴图 {tex_n}，新烘焙 {baked_n}），可 Ctrl+Z 撤销。",
+                    f"Converted {len(manifest)} Unity materials ({tex_n} textured, {baked_n} baked). Ctrl+Z to undo.",
+                ),
+            )
+            return {"FINISHED"}
