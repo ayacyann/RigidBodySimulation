@@ -1,12 +1,12 @@
 # Rigid Body Simulation
 
-**Blender 5.2.x · v2.0.7**　[下载扩展 ZIP](https://github.com/ayacyann/RigidBodySimulation/releases/download/v2.0.7/RigidBodySimulation-2.0.7-Blender5.2-extension.zip) · [发布说明](https://github.com/ayacyann/RigidBodySimulation/releases/tag/v2.0.7) · [English](README_EN.md)
+**Blender 5.2.x · v2.0.7**　[下载扩展 ZIP](https://github.com/ayacyann/RigidBodySimulation/releases/download/v2.0.7/RigidBodySimulation-2.0.7-Blender5.2-extension.zip) · [B 站视频教程](https://www.bilibili.com/video/BV1v62qzYEnh) · [发布说明](https://github.com/ayacyann/RigidBodySimulation/releases/tag/v2.0.7) · [English](README_EN.md)
 
 让长发在角色停步后自然回落，让相邻裙片在转身时保持间距。用 XPBD GPU 或 Bullet CPU 调整刚体链，再按镜头把模拟结果写成可编辑的骨骼关键帧。
 
 ![同一段侧迈动作，左侧静音后头发随身体移动，右侧 XPBD 让发尾和裙摆滞后回落](images/tutorial-2.0.7/physics-preview.gif)
 
-*教程 05:40。左侧物理已静音，右侧开启 XPBD GPU。观察角色换腿、停步时的发梢和裙边。*
+*[教程 05:40](https://www.bilibili.com/video/BV1v62qzYEnh?t=340)。左侧物理已静音，右侧开启 XPBD GPU。观察角色换腿、停步时的发梢和裙边。*
 
 ## 安装与首次使用
 
@@ -18,16 +18,16 @@
 
 ### 教程索引
 
-以下时间对应《Rigid Body Simulation 插件使用教程演示》v2.0.7。点击章节名可跳到本文的操作说明。
+点击时间可在 B 站观看对应片段，点击章节名可跳到本文的操作说明。
 
 | 视频时间 | 章节 | 可以解决的问题 |
 | --- | --- | --- |
-| 00:00 | [面板与建链](#setup) | 怎样确认有没有漏建、重建？ |
-| 01:18 | [GPU 与 CPU 预览](#preview) | 怎样拖动角色试手感？为什么 CPU 播放不动？ |
-| 03:44 | [双骨骼距离限制](#distance) | 怎样防止裙片拉开、挤穿和末端分叉？ |
-| 05:52 | [预热与分段烘焙](#bake) | 怎样只重做一个镜头，保留其他镜头和基础动作？ |
-| 07:51 | [调参、预设与碰撞层](#tuning) | 怎样让发根稳、发梢轻？怎样复用参数？ |
-| 09:20 | [工作流与排查](#help) | 从试摆到交付，哪些状态需要检查？ |
+| [00:00](https://www.bilibili.com/video/BV1v62qzYEnh) | [面板与建链](#setup) | 怎样确认有没有漏建、重建？ |
+| [01:18](https://www.bilibili.com/video/BV1v62qzYEnh?t=78) | [GPU 与 CPU 预览](#preview) | 怎样拖动角色试手感？为什么 CPU 播放不动？ |
+| [03:44](https://www.bilibili.com/video/BV1v62qzYEnh?t=224) | [双骨骼距离限制](#distance) | 怎样防止裙片拉开、挤穿和末端分叉？ |
+| [05:52](https://www.bilibili.com/video/BV1v62qzYEnh?t=352) | [预热与分段烘焙](#bake) | 怎样只重做一个镜头，保留其他镜头和基础动作？ |
+| [07:51](https://www.bilibili.com/video/BV1v62qzYEnh?t=471) | [调参、预设与碰撞层](#tuning) | 怎样让发根稳、发梢轻？怎样复用参数？ |
+| [09:20](https://www.bilibili.com/video/BV1v62qzYEnh?t=560) | [工作流与排查](#help) | 从试摆到交付，哪些状态需要检查？ |
 
 <a name="setup"></a>
 

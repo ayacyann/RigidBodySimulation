@@ -1,12 +1,12 @@
 # Rigid Body Simulation
 
-**Blender 5.2.x · v2.0.7** · [Download the extension ZIP](https://github.com/ayacyann/RigidBodySimulation/releases/download/v2.0.7/RigidBodySimulation-2.0.7-Blender5.2-extension.zip) · [Release notes](https://github.com/ayacyann/RigidBodySimulation/releases/tag/v2.0.7) · [简体中文](README.md)
+**Blender 5.2.x · v2.0.7** · [Download the extension ZIP](https://github.com/ayacyann/RigidBodySimulation/releases/download/v2.0.7/RigidBodySimulation-2.0.7-Blender5.2-extension.zip) · [Video tutorial on Bilibili (Chinese)](https://www.bilibili.com/video/BV1v62qzYEnh) · [Release notes](https://github.com/ayacyann/RigidBodySimulation/releases/tag/v2.0.7) · [简体中文](README.md)
 
 Give long hair time to settle after a step and keep skirt panels together during a turn. Preview your rig with XPBD on the GPU or Bullet on the CPU, then bake each shot to editable bone keyframes.
 
 ![The same side step with the physics drivers muted on the left and XPBD driving the hair and skirt on the right](images/tutorial-2.0.7/physics-preview.gif)
 
-*Tutorial, 05:40. Watch the ends of the hair and the hem as the character shifts weight and stops. Physics is muted on the left and enabled on the right.*
+*[Tutorial, 05:40](https://www.bilibili.com/video/BV1v62qzYEnh?t=340). Watch the ends of the hair and the hem as the character shifts weight and stops. Physics is muted on the left and enabled on the right.*
 
 ## Install and start
 
@@ -18,16 +18,16 @@ If the rig already has chains, [start with a preview](#preview). For a new chara
 
 ### Tutorial chapters
 
-These times refer to the v2.0.7 *Rigid Body Simulation* tutorial. The chapter links open the corresponding instructions below.
+Click a timestamp to watch that part of the tutorial on Bilibili, or a chapter title to read the instructions below.
 
 | Video time | Chapter | What to check |
 | --- | --- | --- |
-| 00:00 | [Inspect the rig and build chains](#setup) | Missing or duplicate physics objects |
-| 01:18 | [GPU and CPU preview](#preview) | Live dragging, playback and gravity |
-| 03:44 | [Bone distance limits](#distance) | Gaps, compression and flared tips |
-| 05:52 | [Preroll and segment baking](#bake) | Redoing one shot without changing the others |
-| 07:51 | [Tuning, presets and collision layers](#tuning) | Firm roots, lighter tips and reusable settings |
-| 09:20 | [Workflow and troubleshooting](#help) | Checks before writing the final keys |
+| [00:00](https://www.bilibili.com/video/BV1v62qzYEnh) | [Inspect the rig and build chains](#setup) | Missing or duplicate physics objects |
+| [01:18](https://www.bilibili.com/video/BV1v62qzYEnh?t=78) | [GPU and CPU preview](#preview) | Live dragging, playback and gravity |
+| [03:44](https://www.bilibili.com/video/BV1v62qzYEnh?t=224) | [Bone distance limits](#distance) | Gaps, compression and flared tips |
+| [05:52](https://www.bilibili.com/video/BV1v62qzYEnh?t=352) | [Preroll and segment baking](#bake) | Redoing one shot without changing the others |
+| [07:51](https://www.bilibili.com/video/BV1v62qzYEnh?t=471) | [Tuning, presets and collision layers](#tuning) | Firm roots, lighter tips and reusable settings |
+| [09:20](https://www.bilibili.com/video/BV1v62qzYEnh?t=560) | [Workflow and troubleshooting](#help) | Checks before writing the final keys |
 
 <a name="setup"></a>
 
