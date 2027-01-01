@@ -316,7 +316,6 @@ if bpy is not None:
         _remove_nonphysics_rigid_bodies,
         _remove_object_and_orphan_data,
         _selected_bone_names,
-        _set_bone_selected,
         _set_display_visibility,
         _set_mask,
         _shared_constraint_mesh,
@@ -960,9 +959,15 @@ if bpy is not None:
             else float(min_multiplier)
         )
         min_mult = max(0.0, min(raw_min, mult))
+        # A full rebuild removes the old slider and invalidates its Blender RNA.
         existing_slider = _find_slider_constraint(armature.name, dist_id)
-        prev_d0 = float(existing_slider.get("rbs_initial_distance", 0.0)) if existing_slider is not None else 0.0
-        prev_bd0 = float(existing_slider.get("rbs_bullet_initial_distance", 0.0)) if existing_slider is not None else 0.0
+        had_existing_slider = existing_slider is not None
+        prev_d0 = prev_bd0 = 0.0
+        prev_anchor_mode = "MID"
+        if had_existing_slider:
+            prev_d0 = float(existing_slider.get("rbs_initial_distance", 0.0))
+            prev_bd0 = float(existing_slider.get("rbs_bullet_initial_distance", 0.0))
+            prev_anchor_mode = str(existing_slider.get("rbs_dist_anchor_mode", "MID"))
 
         # Fast path: update existing constraint group in-place without depsgraph churn.
         group = _existing_group_for_update(armature, dist_id, b1, b2, expected_anchor_mode=expected_mode)
@@ -1052,7 +1057,7 @@ if bpy is not None:
                 d0 = prev_d0
             else:
                 d0 = d_mid_cur
-            if preserve_initial_distance and prev_bd0 > 1e-5 and str(existing_slider.get("rbs_dist_anchor_mode", "MID")) == anchor_mode:
+            if preserve_initial_distance and prev_bd0 > 1e-5 and prev_anchor_mode == anchor_mode:
                 bd0 = prev_bd0
             elif not use_tail and initial_distance_override is not None and float(initial_distance_override) > 1e-5:
                 bd0 = float(initial_distance_override)
@@ -1138,7 +1143,7 @@ if bpy is not None:
             _normalize_rigid_body_animation(armature.name)
             _invalidate_ui_cache()
         _remove_nonphysics_rigid_bodies()
-        return slider, ("UPDATED" if existing_slider is not None else "CREATED")
+        return slider, ("UPDATED" if had_existing_slider else "CREATED")
 
     def remove_distance_limit_by_id(armature_name, dist_id):
         """Remove all generated objects for one distance-limit pair."""
@@ -1191,27 +1196,26 @@ if bpy is not None:
                 ))
         return saved
 
-    def reset_distance_limits_for_armature(armature):
-        """Re-align all distance-limit links, anchors, and slider joints on reset."""
+    def reset_distance_limits_for_armature(armature, *, objects=None):
+        """Align only the distance limits included in this armature reset."""
         if armature is None or armature.type != "ARMATURE":
             return
-        arm_name = armature.name
-        sliders = [
-            obj for obj in bpy.data.objects
-            if obj.get("rbs_generated")
-            and obj.get("rbs_armature") == arm_name
-            and obj.get("rbs_kind") == "DISTANCE_CONSTRAINT"
-            and obj.get("rbs_dist_role") == "SLIDER_LIMIT"
-            and obj.rigid_body_constraint is not None
-        ]
-        if not sliders:
-            return
-        for obj in bpy.data.objects:
-            if (
-                obj.get("rbs_generated")
-                and obj.get("rbs_armature") == arm_name
-                and obj.get("rbs_kind") == "DISTANCE_ANCHOR"
-            ):
+        groups = {}
+        sliders = []
+        for obj in (bpy.data.objects if objects is None else objects):
+            if (not obj.get("rbs_generated") or obj.get("rbs_armature") != armature.name
+                    or obj.get("rbs_kind") not in DISTANCE_OBJECT_KINDS):
+                continue
+            did = str(obj.get("rbs_dist_id", "") or "")
+            groups.setdefault(did, []).append(obj)
+            if (obj.get("rbs_kind") == "DISTANCE_CONSTRAINT" and obj.get("rbs_dist_role") == "SLIDER_LIMIT"
+                    and obj.rigid_body_constraint is not None):
+                sliders.append(obj)
+        for slider in sliders:
+            did = str(slider.get("rbs_dist_id", "") or "")
+            for obj in groups[did]:
+                if obj.get("rbs_kind") != "DISTANCE_ANCHOR":
+                    continue
                 pb = armature.pose.bones.get(str(obj.get("rbs_bone", "") or ""))
                 if pb is not None:
                     head, tail, _delta, _length = _bone_points(armature, pb)
@@ -1222,8 +1226,6 @@ if bpy is not None:
                     obj["rbs_initial_world_matrix"] = _flatten_matrix(init_mat)
                     obj["rbs_root_follow_matrix"] = _flatten_matrix(follow_base.inverted_safe() @ init_mat)
 
-        for slider in sliders:
-            did = str(slider.get("rbs_dist_id", "") or "")
             ep_a = bpy.data.objects.get(str(slider.get("rbs_endpoint_a", "") or ""))
             ep_b = bpy.data.objects.get(str(slider.get("rbs_endpoint_b", "") or ""))
             if ep_a is None or ep_b is None:
@@ -1241,7 +1243,7 @@ if bpy is not None:
             d_max = float(slider.get("rbs_bullet_max_distance", slider.get("rbs_max_distance", d_bullet)))
             d_min = float(slider.get("rbs_bullet_min_distance", slider.get("rbs_min_distance", 0.0)))
             lim_lo, lim_hi = compute_slider_x_limits(d_bullet, d_max, d_min)
-            for obj in _find_distance_objects(arm_name, did):
+            for obj in groups[did]:
                 kind = obj.get("rbs_kind")
                 if kind == "DISTANCE_LINK":
                     if obj.rigid_body is not None:
@@ -1523,9 +1525,7 @@ if bpy is not None:
                 bpy.ops.object.mode_set(mode="POSE")
             targets = {self.bone_a, self.bone_b}
             for pb in arm.pose.bones:
-                _set_bone_selected(pb, pb.name in targets)
-            for db in arm.data.bones:
-                _set_bone_selected(db, db.name in targets)
+                pb.select = pb.name in targets
             arm.data.bones.active = arm.data.bones.get(self.bone_a)
             bpy.context.view_layer.update()
             self.report({"INFO"}, f"已选中距离限制骨骼：{self.bone_a} ↔ {self.bone_b}")

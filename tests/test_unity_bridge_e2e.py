@@ -1,4 +1,4 @@
-"""Headless Blender 4.2 / 5.2 E2E test for RBS v1.3.0 Unity GPU Bridge export.
+"""Headless Blender 5.2 test for Unity GPU Bridge export.
 
 Run via:
     blender --background --factory-startup --python tests/test_unity_bridge_e2e.py
@@ -91,15 +91,7 @@ def _select_pose_bones(arm, names):
     bpy.context.view_layer.objects.active = arm
     bpy.ops.object.mode_set(mode="POSE")
     for pb in arm.pose.bones:
-        b = pb.bone
-        if hasattr(pb, "select"):
-            pb.select = pb.name in names
-        if hasattr(b, "select"):
-            b.select = pb.name in names
-        if hasattr(b, "select_head"):
-            b.select_head = pb.name in names
-        if hasattr(b, "select_tail"):
-            b.select_tail = pb.name in names
+        pb.select = pb.name in names
     arm.data.bones.active = arm.data.bones[names[0]]
 
 
@@ -167,7 +159,7 @@ def main():
 
         doc = json.loads(rbsb_path.read_text(encoding="utf-8"))
         assert doc["schemaVersion"] == "1.0.0"
-        assert doc["exporter"]["pluginVersion"] == "2.0.0"
+        assert doc["exporter"]["pluginVersion"] == "2.0.7"
         assert doc["space"]["alreadyConvertedToUnity"] is False
         assert doc["linkedModel"]["relativePath"] == "HeroRig.glb"
         assert doc["linkedModel"]["format"] == "GLTF"

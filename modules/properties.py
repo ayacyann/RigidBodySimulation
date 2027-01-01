@@ -11,6 +11,10 @@ from bpy.props import (
 )
 from .core import *
 
+def _cb_bullet_drape(self, context):
+    _sync_bullet_drape(self.id_data)
+
+
 def _cb_solver_backend(self, context):
     from .gpu_solver import on_solver_backend_updated
     on_solver_backend_updated(self, context)
@@ -278,7 +282,6 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
     show_xpbd_calibration: BoolProperty(name="展开XPBD校准参数", default=False)
     show_unity_advanced: BoolProperty(name="展开Unity高级导出选项", default=False)
     show_unity_livelink: BoolProperty(name="展开WebSocket Live Link", default=False)
-    show_bullet_cache_in_gpu: BoolProperty(name="展开Bullet缓存烘焙", default=False)
     show_frames_bake_options: BoolProperty(name="展开关键帧烘焙选项", default=False)
     # The two bake iteration parameters mirror the scene rigid-body world. Both
     # are pushed to the world by an update callback, so the panel and Blender's
@@ -300,7 +303,7 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
         min=BAKE_FRAME_MIN,
         max=BAKE_FRAME_MAX,
         description=(
-            "Rigid-body cache start frame: the same range Blender's own Bake uses"
+            "First keyframe of this segment. Preroll is simulated separately"
         ),
         update=_apply_bake_frame_range,
     )
@@ -319,7 +322,7 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
         default=0,
         min=0,
         max=500,
-        description="Number of preroll settle frames inserted before the scene start frame",
+        description="Settle each segment at its initial pose without writing preroll keys",
     )
     bake_estimate_signature: StringProperty(name="预估签名", default="", options={"SKIP_SAVE"})
     bake_frame_seconds: FloatProperty(
@@ -367,6 +370,13 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
         items=_bake_frames_scope_items,
         default=0,
         description="Which armatures or chains to bake into bone keyframes",
+    )
+    frames_delete_scope: EnumProperty(
+        name="本段删除范围",
+        items=_delete_frames_scope_items,
+        default=0,
+        options=set(),
+        description="只影响当前骨架的刚体链。删除范围独立于下方的烘焙范围",
     )
     frames_bake_rotation_only: BoolProperty(
         name="仅旋转通道",
@@ -417,7 +427,10 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
     unity_model_format: EnumProperty(name="模型格式", items=(("GLB", "GLB", ""), ("FBX", "FBX", ""), ("NONE", "None", "")), default="GLB")
     unity_convention: EnumProperty(name="坐标约定", items=(("GLTF_FRONT_MINUS_Y", "glTF", ""), ("SWAP_YZ", "Swap YZ", "")), default="GLTF_FRONT_MINUS_Y")
     unity_pose_source: EnumProperty(name="姿态来源", items=(("INITIAL", "Initial", ""), ("CURRENT", "Current", ""), ("START_FRAME", "Start Frame", "")), default="INITIAL")
-    unity_include_vanilla: BoolProperty(name="包含原生刚体", default=True)
+    unity_include_vanilla: BoolProperty(
+        name="包含原生刚体", default=False,
+        description="额外导出原生刚体和约束。原生刚体不参与 RBS 骨骼链碰撞",
+    )
     unity_export_animations: BoolProperty(name="导出动画", default=True)
     unity_binary_threshold: IntProperty(name="二进制阈值", default=2000, min=0)
     unity_material_mode: EnumProperty(
@@ -539,6 +552,11 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
         default="BULLET_CPU",
         update=_cb_solver_backend,
     )
+    bullet_natural_drape: BoolProperty(
+        name="CPU 自然垂落", default=True, options=set(),
+        description="Soften generated Bullet angular springs for gravity-driven drape. Keep linear springs and XPBD unchanged",
+        update=_cb_bullet_drape,
+    )
     gpu_quality_preset: EnumProperty(
         name="质量预设",
         items=(
@@ -592,7 +610,7 @@ class AYARBS_Settings(bpy.types.PropertyGroup):
     gpu_body_collisions: BoolProperty(
         name="动态刚体互撞",
         default=True,
-        description="Enable dynamic-body to dynamic-body collisions (e.g. Hair vs Skirt on shared collision layers) in GPU XPBD preview and bake",
+        description="仅在不同骨骼链的刚体代理有共同碰撞层时互撞。关闭后仍保留同层骨骼碰撞体代理",
     )
     gpu_preview_active: BoolProperty(name="GPU预览运行中", default=False, options={"SKIP_SAVE"})
     gpu_active_backend: StringProperty(name="当前活跃后端", default="", options={"SKIP_SAVE"})

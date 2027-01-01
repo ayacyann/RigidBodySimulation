@@ -81,14 +81,9 @@ def _find_free_port() -> int:
 
 
 def _select_bone(arm, name: str, active: bool = False) -> None:
-    pb = arm.pose.bones[name]
-    if hasattr(pb, "select"):
-        pb.select = True
-    b = arm.data.bones[name]
-    if hasattr(b, "select"):
-        b.select = True
+    arm.pose.bones[name].select = True
     if active:
-        arm.data.bones.active = b
+        arm.data.bones.active = arm.data.bones[name]
 
 
 def _build_test_armature():
@@ -114,12 +109,8 @@ def _build_test_armature():
         _select_bone(arm, f"Hair_{i}", active=(i == 0))
     assert bpy.ops.rbs.build_chain() == {"FINISHED"}
 
-    for b in arm.data.bones:
-        if hasattr(b, "select"):
-            b.select = False
     for pb in arm.pose.bones:
-        if hasattr(pb, "select"):
-            pb.select = False
+        pb.select = False
     _select_bone(arm, "Hair_0", active=True)
     assert bpy.ops.rbs.add_colliders() == {"FINISHED"}
     return arm
@@ -237,7 +228,36 @@ def main() -> None:
         echo_u = unity_cli.recv_json(timeout=0.15)
         assert echo_u is None, f"Unexpected echo loop frame sent back to Unity: {echo_u}"
 
-        # 5. Stop server via operator & verify clean socket release
+        # 5. A changed distance bound or optional tail is not representable by
+        # PATCH_PARAMS. Even when the pair IDs stay the same, send both clients
+        # the new bounds so their next solve does not use a stale constraint.
+        def receive_limit():
+            rev = ll._SESSION.tracker.rev
+            time.sleep(0.06)
+            _pump_until(lambda: ll._SESSION.tracker.rev > rev)
+            msgs = [cli.recv_json() for cli in (unity_cli, tuanjie_cli)]
+            assert all(m and m["type"] == "FULL_SYNC" for m in msgs), msgs
+            assert msgs[0]["rbsbJson"] == msgs[1]["rbsbJson"]
+            return json.loads(msgs[0]["rbsbJson"])["auxiliaryConstraints"]["distanceLimits"][0]
+
+        for bone in arm.pose.bones:
+            bone.select = False
+        _select_bone(arm, "Hair_1", active=True)
+        _select_bone(arm, "Hair_3")
+        settings.distance_limit_match_mode = "SELECTED_PAIR"
+        settings.distance_limit_multiplier = 1.2
+        assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+        initial = receive_limit()
+        assert initial["tailMaxDistance"] > 0
+        settings.distance_limit_multiplier = 1.4
+        assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
+        changed = receive_limit()
+        assert changed["maxDistance"] > initial["maxDistance"]
+        assert changed["tailMaxDistance"] > initial["tailMaxDistance"]
+        settings.distance_limit_tail_guard = False
+        assert "tailMaxDistance" not in receive_limit()
+
+        # 6. Stop server via operator & verify clean socket release
         assert bpy.ops.rbs.unity_livelink_toggle() == {"FINISHED"}
         assert bool(settings.unity_ll_active) is False
         print(

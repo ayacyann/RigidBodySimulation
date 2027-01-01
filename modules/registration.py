@@ -2,11 +2,19 @@
 
 import bpy
 
+from . import gpu_cache
+from .segments import AYARBS_OT_bake_segment
+
 from .core import (
     _PROPERTY_TOOLTIP_TRANSLATIONS,
     _rbs_deferred_repair,
     _rbs_depsgraph_update_post,
     _rbs_frame_change_post,
+    _rbs_playback_pre,
+    _rbs_playback_post,
+    _rbs_playback_save_pre,
+    _rbs_playback_save_post,
+    _restore_bullet_playback,
     _rbs_load_post,
     _update_static_ik_helpers,
 )
@@ -67,6 +75,9 @@ from .frames import (
     AYARBS_OT_bake_cache_and_frames,
     AYARBS_OT_stop_frames_bake,
     AYARBS_OT_delete_frames_bake,
+    AYARBS_OT_delete_rigid_chain_frames,
+    AYARBS_OT_delete_segment_chain_frames,
+    AYARBS_OT_cleanup_chain_location_keys,
     _rbs_load_pre,
     cancel_active_frames_bake,
 )
@@ -142,10 +153,14 @@ CLASSES = (
     AYARBS_OT_estimate_bake_cache,
     AYARBS_OT_delete_bake,
     AYARBS_OT_sync_scene_frame_range,
+    AYARBS_OT_bake_segment,
     AYARBS_OT_bake_to_frames,
     AYARBS_OT_bake_cache_and_frames,
     AYARBS_OT_stop_frames_bake,
     AYARBS_OT_delete_frames_bake,
+    AYARBS_OT_delete_rigid_chain_frames,
+    AYARBS_OT_delete_segment_chain_frames,
+    AYARBS_OT_cleanup_chain_location_keys,
     AYARBS_OT_add_rotation_transfer,
     AYARBS_OT_remove_rotation_transfer,
     AYARBS_OT_remove_all_rotation_transfer,
@@ -195,7 +210,7 @@ def _is_own_class(cls):
     module = str(getattr(cls, "__module__", "") or "")
     if any(module == prefix or module.startswith(prefix + ".") for prefix in _OWN_PACKAGE_PREFIXES):
         return True
-    # Blender 4.2+ extensions are imported below
+    # Blender extensions are imported below
     # ``bl_ext.<repository>.<extension_id>``. The repository name is user
     # configurable, so match the stable extension id instead of a fixed
     # repository prefix.
@@ -243,7 +258,7 @@ def _find_registered_class(cls):
 
 
 def _translation_domain():
-    """Return a unique translation key compatible with Blender 4.2+ extensions.
+    """Return the translation key for this Blender extension.
 
     Under ``bl_ext.<repo>.rigid_body_simulation.modules``, ``split('.')[0]``
     would return ``'bl_ext'`` and collide with unrelated extensions.
@@ -264,7 +279,15 @@ def _remove_own_handlers():
     handler_lists = (
         bpy.app.handlers.load_pre,
         bpy.app.handlers.load_post,
+        bpy.app.handlers.animation_playback_pre,
+        bpy.app.handlers.animation_playback_post,
+        bpy.app.handlers.frame_change_pre,
         bpy.app.handlers.frame_change_post,
+        bpy.app.handlers.save_pre,
+        bpy.app.handlers.save_post,
+        bpy.app.handlers.save_post_fail,
+        bpy.app.handlers.undo_post,
+        bpy.app.handlers.redo_post,
         bpy.app.handlers.depsgraph_update_post,
     )
     for handlers in handler_lists:
@@ -385,6 +408,15 @@ def register():
         bpy.app.handlers.load_pre.append(_rbs_livelink_load_pre)
     if _rbs_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_rbs_load_post)
+    for handlers, callback in (
+        (bpy.app.handlers.animation_playback_pre, _rbs_playback_pre),
+        (bpy.app.handlers.animation_playback_post, _rbs_playback_post),
+        (bpy.app.handlers.save_pre, _rbs_playback_save_pre),
+        (bpy.app.handlers.save_post, _rbs_playback_save_post),
+        (bpy.app.handlers.save_post_fail, _rbs_playback_save_post),
+    ):
+        if callback not in handlers:
+            handlers.append(callback)
     if _rbs_frame_change_post not in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.append(_rbs_frame_change_post)
     if _rbs_livelink_frame_change_post not in bpy.app.handlers.frame_change_post:
@@ -398,6 +430,7 @@ def register():
     ensure_distance_overlay_handler()
     register_selection_sync_msgbus()
     _rbs_load_post(None)
+    gpu_cache.register_handlers()
     try:
         bpy.app.timers.register(_rbs_deferred_repair, first_interval=0.1)
     except (RuntimeError, ValueError):
@@ -405,11 +438,13 @@ def register():
 
 
 def unregister():
+    _restore_bullet_playback()
     unregister_selection_sync_msgbus()
     reset_selection_sync_state()
     remove_distance_overlay_handler()
     stop_livelink_server()
     stop_gpu_preview()
+    gpu_cache.suspend_all()
     dispose_gpu_caches()
     _remove_own_handlers()
     _remove_scene_property()

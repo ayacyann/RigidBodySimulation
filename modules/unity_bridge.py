@@ -21,7 +21,7 @@ from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 
 RBSB_SCHEMA_VERSION = "1.0.0"
-RBSB_PLUGIN_VERSION = "2.0.0"
+RBSB_PLUGIN_VERSION = "2.0.7"
 RBSB_BINARY_MAGIC = b"RBSB"
 RBSB_BINARY_VERSION = 1
 
@@ -400,7 +400,7 @@ def validate_rig_payload(payload, extra_issues=None):
     for body in bodies:
         if body.get("motionType") != "DYNAMIC":
             continue
-        cmask = int(body.get("collisionCollideMask", 0) or 0)
+        cmask = int(body.get("collisionCollideMask", 0) or 0) & int(body.get("collisionLayerMask", 0) or 0)
         if cmask == 0:
             continue
         pa = body.get("initialPosWorld", (0.0, 0.0, 0.0))
@@ -408,9 +408,11 @@ def validate_rig_payload(payload, extra_issues=None):
         if ra <= 0.0:
             continue
         for col in colliders:
+            if (body.get("kind") == "BODY") != (col.get("kind") == "COLLIDER"):
+                continue
             if (cmask & int(col.get("collisionLayerMask", 0) or 0)) == 0:
                 continue
-            if col.get("boneIndex", -1) == body.get("boneIndex", -2) and col.get("followMode") == "STATIC_SIMULATED_BONE":
+            if col.get("boneIndex", -1) >= 0 and col["boneIndex"] == body.get("boneIndex"):
                 continue
             pb = col.get("initialPosWorld", (0.0, 0.0, 0.0))
             rb = float(col.get("shape", {}).get("radius", 0.0) or 0.0)
@@ -476,6 +478,7 @@ if bpy is not None:
             ROOT_COLLECTION,
             ROTATION_TRANSFER_PREFIX,
             SIMULATION_LIMIT_ROTATION_NAME,
+            _matrix_from_flat,
             _ui_text,
         )
     except ImportError:
@@ -532,6 +535,21 @@ if bpy is not None:
         rot = bone_rest_mat.decompose()[1].normalized().to_matrix().to_4x4()
         rot.translation = arm_world @ ((bone.head_local + bone.tail_local) * 0.5)
         return rot
+
+    def _xpbd_collider_bind_matrix(obj, armature, arm_world, bone, bone_rest_mat):
+        # A hidden proxy's world matrix can be stale. Use its bone-parent
+        # transform instead, retaining edits to the proxy's local offset.
+        if obj.parent == armature and obj.parent_type == "BONE" and obj.parent_bone == bone.name:
+            parent = arm_world if bone.use_relative_parent else (
+                bone_rest_mat @ Matrix.Translation((0.0, bone.length, 0.0))
+            )
+            return parent @ obj.matrix_parent_inverse @ obj.matrix_basis
+        # Cycle protection detaches colliders from simulated bones. Recreate
+        # their generated geometry for the initial snap only.
+        mat = _rbs_bone_rest_body_matrix(arm_world, bone, bone_rest_mat)
+        if obj.get("rbs_collision_shape") == "CAPSULE":
+            mat = mat @ Matrix.Rotation(-math.pi * 0.5, 4, "X")
+        return mat
 
     def _has_bad_scale(obj):
         sx, sy, sz = float(obj.scale[0]), float(obj.scale[1]), float(obj.scale[2])
@@ -864,8 +882,10 @@ if bpy is not None:
 
         ls_stiff = [float(getattr(con, f"spring_stiffness_{ax}", 0.0)) for ax in "xyz"]
         ls_damp = [float(getattr(con, f"spring_damping_{ax}", 0.0)) for ax in "xyz"]
-        as_stiff = [float(getattr(con, f"spring_stiffness_ang_{ax}", 0.0)) for ax in "xyz"]
-        as_damp = [float(getattr(con, f"spring_damping_ang_{ax}", 0.0)) for ax in "xyz"]
+        # The XPBD and Unity converters apply their own angular calibration.
+        from .core import _original_joint_angles
+        angles = _original_joint_angles(joint_obj)
+        as_stiff, as_damp = angles[:3], angles[3:]
 
         return {
             "id": joint_id,
@@ -958,14 +978,21 @@ if bpy is not None:
     def collect_armature_rbsb(
         context,
         armature,
-        include_vanilla=True,
+        include_vanilla=False,
         pose_source="INITIAL",
         convention="GLTF_FRONT_MINUS_Y",
         linked_model_rel="",
         model_format="NONE",
         linked_model_sha256="",
+        validate=True,
+        xpbd_bind=False,
     ):
-        """Collect complete ``.rbsb`` v1.0.0 payload and preflight issues for ``armature``."""
+        """Collect the ``.rbsb`` payload and issues for ``armature``.
+
+        Internal solver callers can skip export preflight with ``validate=False``.
+        ``xpbd_bind`` derives offsets in one rest space before sampling animation.
+        Issues found while collecting objects are always returned.
+        """
         if armature is None or armature.type != "ARMATURE":
             raise ValueError("Target object must be an Armature.")
 
@@ -996,7 +1023,7 @@ if bpy is not None:
             context.view_layer.update()
             depsgraph = context.evaluated_depsgraph_get()
             arm_eval = armature.evaluated_get(depsgraph)
-            arm_world = armature.matrix_world.copy()
+            arm_world = (arm_eval if xpbd_bind else armature).matrix_world.copy()
 
             # 1. Skeleton hierarchy (topological parent-first ordering)
             ordered_bones = []
@@ -1020,12 +1047,7 @@ if bpy is not None:
             for idx, bone in enumerate(ordered_bones):
                 bone_name_to_idx[bone.name] = idx
                 parent_idx = bone_name_to_idx[bone.parent.name] if bone.parent is not None else -1
-                parts = []
-                cur = bone
-                while cur is not None:
-                    parts.append(cur.name)
-                    cur = cur.parent
-                path = "/".join(reversed(parts))
+                path = bones_out[parent_idx]["path"] + "/" + bone.name if parent_idx >= 0 else bone.name
 
                 rest_mat = arm_world @ bone.matrix_local
                 rest_head = arm_world @ bone.head_local
@@ -1067,11 +1089,12 @@ if bpy is not None:
             rbs_distance_points = {}
             rbs_owned_set = set()
 
-            for obj in sorted(bpy.data.objects, key=lambda o: o.name):
-                if not obj.get("rbs_generated"):
-                    continue
-                if str(obj.get("rbs_armature", "")) != armature.name:
-                    continue
+            arm_name = armature.name
+            owned_objects = (
+                obj for obj in bpy.data.objects
+                if obj.get("rbs_generated") and str(obj.get("rbs_armature", "")) == arm_name
+            )
+            for obj in sorted(owned_objects, key=lambda o: o.name):
                 kind = str(obj.get("rbs_kind", ""))
                 rbs_owned_set.add(obj)
                 if kind == "ANCHOR":
@@ -1081,7 +1104,15 @@ if bpy is not None:
                 elif kind == "BODY":
                     rbs_bodies.append(obj)
                 elif kind == "COLLIDER":
-                    rbs_colliders.append(obj)
+                    # A deleted bone / removed passive rigid body must not leave a
+                    # world-space obstacle at its last transform.
+                    if (obj.get("rbs_bone") in bone_name_to_idx
+                            and obj.rigid_body is not None and obj.rigid_body.type == "PASSIVE"):
+                        rbs_colliders.append(obj)
+                    else:
+                        extra_issues.append({"level": "WARNING", "code": "INVALID_BONE_COLLIDER",
+                                             "message": f"Skipping unbound collider '{obj.name}'.",
+                                             "objectName": obj.name})
                 elif kind == "CONSTRAINT" and obj.rigid_body_constraint is not None:
                     rbs_joints.append(obj)
                 elif kind == "DISTANCE_CONSTRAINT" and obj.rigid_body_constraint is not None:
@@ -1100,10 +1131,18 @@ if bpy is not None:
                 cid = str(obj.get("rbs_chain_id", "") or "")
                 if cid:
                     chain_bodies_map.setdefault(cid, []).append(obj)
+            # Objects are name-sorted. Keep the same first match as the old per-chain scans.
+            anchor_follow_by_chain = {}
             for obj in rbs_anchors:
                 cid = str(obj.get("rbs_chain_id", "") or "")
                 if cid:
                     chain_bodies_map.setdefault(cid, [])
+                    follow = obj.get("rbs_follow_strength")
+                    if follow is not None:
+                        anchor_follow_by_chain.setdefault(cid, follow)
+            first_joint_by_chain = {}
+            for obj in rbs_joints:
+                first_joint_by_chain.setdefault(str(obj.get("rbs_chain_id", "")), obj)
 
             chains_out = []
             for cid in sorted(chain_bodies_map.keys()):
@@ -1119,13 +1158,10 @@ if bpy is not None:
                 root_name = bones_out[root_bi]["name"] if root_bi >= 0 else ""
                 sample = members[0] if members else None
                 sample_rb = sample.rigid_body if sample is not None else None
-                sample_joint = next((j for j in rbs_joints if str(j.get("rbs_chain_id", "")) == cid), None)
+                sample_joint = first_joint_by_chain.get(cid)
 
                 follow_str = float(sample.get("rbs_follow_strength", 0.5)) if sample is not None else 0.5
-                for anc in rbs_anchors:
-                    if str(anc.get("rbs_chain_id", "")) == cid and anc.get("rbs_follow_strength") is not None:
-                        follow_str = float(anc.get("rbs_follow_strength"))
-                        break
+                follow_str = float(anchor_follow_by_chain.get(cid, follow_str))
 
                 chains_out.append({
                     "chainId": cid,
@@ -1169,12 +1205,19 @@ if bpy is not None:
                 bone_idx = bone_name_to_idx.get(bname, -1)
 
                 wmat = _world_matrix_for_source(obj, depsgraph, pose_source)
-                if pose_source == "INITIAL" and obj.get("rbs_initial_world_matrix") is None and bone_idx >= 0:
-                    if kind == "ANCHOR":
+                # Bullet proxies can remain at the creation frame after the
+                # one-shot follow flags expire. Their world poses must never
+                # cancel out keyed armature motion in the XPBD local offsets.
+                if pose_source == "INITIAL" and bone_idx >= 0 and (xpbd_bind or obj.get("rbs_initial_world_matrix") is None):
+                    if xpbd_bind and obj.get("rbs_kind") == "DISTANCE_ANCHOR":
+                        local = _matrix_from_flat(obj.get("rbs_root_follow_matrix"))
+                        if local is not None:
+                            wmat = bone_rest_mats[bone_idx] @ local
+                    elif kind == "ANCHOR":
                         # _update_dynamic_root_anchors() mutates ANCHOR.matrix_world on every frame;
                         # reconstruct its exact rest pose from the owning bone's rest tail & rotation.
                         wmat = _rbs_bone_rest_anchor_matrix(arm_world, ordered_bones[bone_idx], bone_rest_mats[bone_idx])
-                    elif kind == "BODY" and obj.get("rbs_initial_follow_frame") is not None:
+                    elif kind == "BODY" and (xpbd_bind or obj.get("rbs_initial_follow_frame") is not None):
                         # reset_body_positions() may have relocated BODY.matrix_world on a non-rest frame.
                         wmat = _rbs_bone_rest_body_matrix(arm_world, ordered_bones[bone_idx], bone_rest_mats[bone_idx])
 
@@ -1212,6 +1255,8 @@ if bpy is not None:
                         break
 
                 mask = 0 if kind == "ANCHOR" else _read_collision_mask(obj, rb, _DEFAULT_MASK)
+                if is_rbs_body and (chain_idx < 0 or bone_idx < 0 or rb is None):
+                    mask = 0
                 mass = 0.0 if motion_type != "DYNAMIC" else float(rb.mass if rb is not None else 0.5)
                 bodies_out.append({
                     "id": bid,
@@ -1248,21 +1293,25 @@ if bpy is not None:
             # 5. Collect RBS colliders
             colliders_out = []
 
-            def _add_collider(obj, default_follow="BONE"):
+            def _add_collider(obj, kind):
                 si = _has_bad_scale(obj)
                 if si is not None and si[0] == "NEGATIVE_SCALE":
                     extra_issues.append({"level": "ERROR", "code": si[0], "message": si[1], "objectName": obj.name})
                 cid_num = len(colliders_out)
                 wmat = _world_matrix_for_source(obj, depsgraph, pose_source)
                 rb = obj.rigid_body
-                loc, rot_wxyz, shape = _extract_shape_and_rot(obj, rb, wmat, extra_issues, is_rbs_body=False)
                 bname = str(obj.get("rbs_bone", "") or "")
                 if not bname and obj.parent == armature and obj.parent_type == "BONE":
                     bname = obj.parent_bone
                 bone_idx = bone_name_to_idx.get(bname, -1)
-                fmode = str(obj.get("rbs_follow_mode", default_follow if bone_idx >= 0 else "WORLD_STATIC"))
+                fmode = str(obj.get("rbs_follow_mode", "BONE" if bone_idx >= 0 else "WORLD_STATIC"))
                 if fmode not in _FOLLOW_ENUM:
                     fmode = "BONE" if bone_idx >= 0 else "WORLD_STATIC"
+                if xpbd_bind and kind == "COLLIDER" and bone_idx >= 0 and fmode != "WORLD_STATIC":
+                    wmat = _xpbd_collider_bind_matrix(
+                        obj, armature, arm_world, ordered_bones[bone_idx], bone_rest_mats[bone_idx],
+                    )
+                loc, rot_wxyz, shape = _extract_shape_and_rot(obj, rb, wmat, extra_issues, is_rbs_body=False)
                 if bone_idx >= 0:
                     canonical_mat = Matrix.Translation(loc) @ Quaternion(rot_wxyz).to_matrix().to_4x4()
                     off_pos, off_rot = _compute_bone_local_offset(ref_bone_mats[bone_idx], canonical_mat)
@@ -1271,6 +1320,7 @@ if bpy is not None:
                 colliders_out.append({
                     "id": cid_num,
                     "name": obj.name,
+                    "kind": kind,
                     "boneIndex": bone_idx,
                     "followMode": fmode,
                     "shape": shape,
@@ -1284,7 +1334,7 @@ if bpy is not None:
                 })
 
             for col in rbs_colliders:
-                _add_collider(col)
+                _add_collider(col, "COLLIDER")
 
             # 6. Optional vanilla Blender rigid-body fallback
             vanilla_joints = []
@@ -1315,14 +1365,14 @@ if bpy is not None:
                         o1, o2 = con.object1, con.object2
                         if (o1 in referenced_objs or o2 in referenced_objs) and o1 is not None and o2 is not None:
                             for o in (o1, o2):
-                                if o not in referenced_objs and o not in rbs_owned_set and o.rigid_body is not None:
+                                if o not in referenced_objs and not o.get("rbs_generated") and o.rigid_body is not None:
                                     referenced_objs.add(o)
                                     changed = True
 
                 for obj in sorted(referenced_objs, key=lambda o: o.name):
                     rb = obj.rigid_body
                     if rb.type == "PASSIVE":
-                        _add_collider(obj, default_follow="BONE")
+                        _add_collider(obj, "VANILLA_PASSIVE")
                     elif rb.kinematic:
                         _add_body(obj, "VANILLA_KINEMATIC", "KINEMATIC")
                     else:
@@ -1358,7 +1408,7 @@ if bpy is not None:
                     if j_obj.parent in body_obj_to_id:
                         p_bid = body_obj_to_id[j_obj.parent]
                         wmat = body_raw_mats[p_bid] @ j_obj.matrix_parent_inverse @ j_obj.matrix_basis
-                    elif j_obj.get("rbs_generated") and o2.get("rbs_initial_follow_frame") is not None:
+                    elif j_obj.get("rbs_generated") and (xpbd_bind or o2.get("rbs_initial_follow_frame") is not None):
                         c_bname = str(o2.get("rbs_bone", "") or "")
                         c_bi = bone_name_to_idx.get(c_bname, -1)
                         if c_bi >= 0:
@@ -1433,6 +1483,7 @@ if bpy is not None:
                             rec["tailMaxDistance"] = float(d_tail0 * mult)
                             rec["tailMinDistance"] = float(d_tail0 * min_mult)
                 distance_limits_out.append(rec)
+                ignore_set.add((min(id_a, id_b), max(id_a, id_b)))
 
             # 8. Collect boneDrivers & auxiliary constraints
             bone_drivers_out = []
@@ -1644,7 +1695,8 @@ if bpy is not None:
                 },
             }
 
-        return payload, validate_rig_payload(payload, extra_issues)
+        issues = validate_rig_payload(payload, extra_issues) if validate else extra_issues
+        return payload, issues
 
     def _collect_exportable_rig_objects(context, armature):
         """Return ``armature`` plus skinned/parented non-proxy meshes."""
@@ -1768,7 +1820,7 @@ if bpy is not None:
         export_model=True,
         model_format="GLB",
         convention="GLTF_FRONT_MINUS_Y",
-        include_vanilla=True,
+        include_vanilla=False,
         export_animations=True,
         pose_source="INITIAL",
         binary_threshold=2000,

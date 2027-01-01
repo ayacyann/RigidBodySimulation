@@ -304,6 +304,7 @@ def compute_topology_hash(payload):
             str(b.get("name", "")),
             int(b.get("boneIndex", -1)),
             int(b.get("chainIndex", -1)),
+            str(b.get("kind", "")),
             str(b.get("motionType", "DYNAMIC")),
             str((b.get("shape") or {}).get("type", "BOX")),
         )
@@ -314,6 +315,8 @@ def compute_topology_hash(payload):
             int(c.get("id", 0)),
             str(c.get("name", "")),
             int(c.get("boneIndex", -1)),
+            str(c.get("kind", "")),
+            str(c.get("followMode", "BONE")),
             str((c.get("shape") or {}).get("type", "CAPSULE")),
         )
         for c in payload.get("colliders", [])
@@ -326,21 +329,17 @@ def compute_topology_hash(payload):
             int(j.get("bodyBId", -1)),
             int(j.get("chainIndex", -1)),
             bool(j.get("isRootJoint", False)),
+            bool(j.get("disableCollision", False)),
         )
         for j in payload.get("joints", [])
     ]
     hash_obj = {"bones": bones, "chains": chains, "bodies": bodies, "colliders": colliders, "joints": joints}
+    hash_obj["ignorePairs"] = payload.get("collisionIgnorePairs", [])
     dist_limits = (payload.get("auxiliaryConstraints") or {}).get("distanceLimits") or []
     if dist_limits:
-        hash_obj["distanceLimits"] = [
-            (
-                int(d.get("bodyAId", -1)),
-                int(d.get("bodyBId", -1)),
-                round(float(d.get("maxDistance", 0.0)), 6),
-                round(float(d.get("minDistance", 0.0)), 6),
-            )
-            for d in dist_limits
-        ]
+        # PATCH_PARAMS has no pair-limit fields. Include the optional tail
+        # anchors, distances and compliance even if the two body IDs are stable.
+        hash_obj["distanceLimits"] = [sorted(d.items()) for d in dist_limits]
     raw = json.dumps(
         hash_obj,
         separators=(",", ":"),
@@ -388,14 +387,17 @@ def extract_param_snapshot(payload, *, enable_joint_damping=True, global_stiffne
             "collisionMask": int(c.get("collisionMask", 1 << 19)) & 0xFFFFF,
         }
 
+    chain_ids = [c.get("chainId", "") for c in payload.get("chains", [])]
     bodies = {}
     for b in payload.get("bodies", []):
         key = str(b.get("name", "")) or f"#{b.get('id', 0)}"
+        ci = int(b.get("chainIndex", -1))
         lim = b.get("limitDistance") or {}
         lim_dist = float(lim.get("maxDistance", -1.0)) if lim.get("enabled") else -1.0
         bodies[key] = {
             "id": int(b.get("id", 0)),
             "name": str(b.get("name", "")),
+            "chainId": chain_ids[ci] if 0 <= ci < len(chain_ids) and b.get("kind", "BODY") == "BODY" else "",
             "mass": float(b.get("mass", 0.0)),
             "linearDamping": float(b.get("linearDamping", 0.0)),
             "angularDamping": float(b.get("angularDamping", 0.0)),
@@ -516,6 +518,10 @@ def diff_param_snapshots(prev, curr, eps=1e-5):
             chain_patches.append(dict(cc, mask=m))
 
     body_patches = []
+    # Unity applies the chain patch first. Reassert per-segment overrides even
+    # when only the chain's first segment changed since the last snapshot.
+    changed_masks = {p["chainId"]: p["collisionMask"] for p in chain_patches
+                     if p["mask"] & CHAIN_MASK_COLLISION_MASK}
     p_bodies = prev["bodies"]
     for key, cb in curr["bodies"].items():
         pb = p_bodies.get(key)
@@ -534,9 +540,12 @@ def diff_param_snapshots(prev, curr, eps=1e-5):
             m |= BODY_MASK_RESTITUTION
         if _float_diff(pb["followStrength"], cb["followStrength"], eps):
             m |= BODY_MASK_FOLLOW_STRENGTH
-        if int(pb["collisionLayerMask"]) != int(cb["collisionLayerMask"]):
+        chain_mask = changed_masks.get(cb.get("chainId"))
+        if int(pb["collisionLayerMask"]) != int(cb["collisionLayerMask"]) or (
+                chain_mask is not None and chain_mask != cb["collisionLayerMask"]):
             m |= BODY_MASK_LAYER_MASK
-        if int(pb["collisionCollideMask"]) != int(cb["collisionCollideMask"]):
+        if int(pb["collisionCollideMask"]) != int(cb["collisionCollideMask"]) or (
+                chain_mask is not None and chain_mask != cb["collisionCollideMask"]):
             m |= BODY_MASK_COLLIDE_MASK
         if _float_diff(pb["limitMaxDistance"], cb["limitMaxDistance"], eps):
             m |= BODY_MASK_LIMIT_DISTANCE
@@ -1095,11 +1104,14 @@ if bpy is not None:
         DAMPED_FOLLOW_PREFIX,
         SPRING_PARAMETER_SCALE,
         _apply_constraint_angle_limits,
+        _apply_layers_to_objects,
         _clamp_swing_twist_rad,
         _invalidate_ui_cache,
         _is_root_joint_object,
         _lerp_taper,
         _safe_root_damping_factor,
+        _selected_bone_names,
+        _sync_collider_layers,
     )
     from .unity_bridge import (
         RBSB_PLUGIN_VERSION,
@@ -1150,16 +1162,26 @@ if bpy is not None:
         body_objs = []
         col_objs = []
         joint_objs = []
+        distance_pairs = []
         for obj in bpy.data.objects:
             if not obj.get("rbs_generated") or obj.get("rbs_armature") != arm.name:
                 continue
             kind = str(obj.get("rbs_kind", ""))
             if kind in ("BODY", "ANCHOR") and obj.rigid_body is not None:
                 body_objs.append(obj)
-            elif kind == "COLLIDER" and obj.rigid_body is not None:
+            elif (kind == "COLLIDER" and obj.rigid_body is not None and obj.rigid_body.type == "PASSIVE"
+                  and str(obj.get("rbs_bone", "")) in arm.data.bones):
                 col_objs.append(obj)
             elif kind == "CONSTRAINT" and obj.rigid_body_constraint is not None:
                 joint_objs.append(obj)
+            elif (kind == "DISTANCE_CONSTRAINT" and obj.get("rbs_dist_role") == "SLIDER_LIMIT"
+                  and obj.rigid_body_constraint is not None):
+                distance_pairs.append((
+                    obj.name, obj.get("rbs_endpoint_a", ""), obj.get("rbs_endpoint_b", ""),
+                    obj.get("rbs_initial_distance", 0.0), obj.get("rbs_min_distance", 0.0),
+                    obj.get("rbs_max_distance", 0.0), obj.get("rbs_dist_min_multiplier", 0.0),
+                    obj.get("rbs_dist_multiplier", 1.2),
+                ))
 
         body_objs.sort(key=lambda o: o.name)
         col_objs.sort(key=lambda o: o.name)
@@ -1172,7 +1194,7 @@ if bpy is not None:
             rb = obj.rigid_body
             kind = str(obj.get("rbs_kind", "BODY"))
             is_dyn = kind == "BODY" and not bool(rb.kinematic) and str(rb.type) == "ACTIVE"
-            mask_bits = bits_to_collision_mask(rb.collision_collections, _MAX_COLLISION_BITS)
+            mask_bits = bits_to_collision_mask(rb.collision_collections, _MAX_COLLISION_BITS) if is_dyn else 0
             lim_dist = -1.0
             for c in obj.constraints:
                 if c.type == "LIMIT_DISTANCE" and c.name.startswith(BODY_LIMIT_DISTANCE_PREFIX) and not c.mute:
@@ -1197,6 +1219,7 @@ if bpy is not None:
             bodies[obj.name] = {
                 "id": idx,
                 "name": obj.name,
+                "chainId": cid if kind == "BODY" else "",
                 "mass": float(rb.mass) if is_dyn else 0.0,
                 "linearDamping": float(rb.linear_damping),
                 "angularDamping": float(rb.angular_damping),
@@ -1222,7 +1245,8 @@ if bpy is not None:
                 "margin": float(rb.collision_margin) if getattr(rb, "use_margin", False) else 0.0,
                 "collisionLayerMask": mask_bits,
             }
-            topo_cols.append((obj.name, str(obj.get("rbs_bone", "")), str(rb.collision_shape)))
+            topo_cols.append((obj.name, str(obj.get("rbs_bone", "")), str(rb.collision_shape),
+                              str(obj.get("rbs_follow_mode", "BONE")), tuple(obj.get("rbs_collision_dimensions", ()))))
 
         joints = {}
         topo_joints = []
@@ -1244,7 +1268,7 @@ if bpy is not None:
             }
             n1 = con.object1.name if con.object1 else ""
             n2 = con.object2.name if con.object2 else ""
-            topo_joints.append((obj.name, n1, n2, str(obj.get("rbs_chain_id", ""))))
+            topo_joints.append((obj.name, n1, n2, str(obj.get("rbs_chain_id", "")), bool(con.disable_collisions)))
 
         topo_bones = [
             (b.name, b.parent.name if b.parent else "")
@@ -1257,6 +1281,9 @@ if bpy is not None:
                 "bodies": topo_bodies,
                 "colliders": topo_cols,
                 "joints": topo_joints,
+                "distancePairs": sorted(distance_pairs),
+                "tailGuard": bool(distance_pairs and getattr(settings, "distance_limit_tail_guard", True)),
+                "includeVanilla": bool(getattr(settings, "unity_include_vanilla", False)),
             },
             separators=(",", ":"),
             ensure_ascii=False,
@@ -1290,7 +1317,7 @@ if bpy is not None:
             })
         return out
 
-    def _apply_chain_patch_blender(arm, settings, cp, sync_settings=False):
+    def _apply_chain_patch_blender(arm, settings, cp, sync_settings=False, changed_layers=None):
         cid = str(cp.get("chainId", "") or "")
         mask = int(cp.get("mask", 0))
         if not cid or mask == 0:
@@ -1323,6 +1350,13 @@ if bpy is not None:
         base_swing = max(0.0, float(cp["maxSwingRad"]) if (mask & CHAIN_MASK_MAX_SWING) else float(ref.get("rbs_base_swing_rad", math.radians(45.0)) if ref else math.radians(45.0)))
         base_twist = max(0.0, float(cp["maxTwistRad"]) if (mask & CHAIN_MASK_MAX_TWIST) else float(ref.get("rbs_base_twist_rad", math.radians(15.0)) if ref else math.radians(15.0)))
         col_mask = int(cp.get("collisionMask", 0)) & 0xFFFFF
+        if mask & CHAIN_MASK_COLLISION_MASK:
+            layers = tuple(_mask_to_bits(col_mask))
+            changed_bodies = [body for body in bodies if tuple(body.rigid_body.collision_collections) != layers]
+            if changed_bodies:
+                _apply_layers_to_objects(changed_bodies, layers)
+                if changed_layers is not None:
+                    changed_layers.add(cid)
 
         taper_mass = float(ref.get("rbs_taper_mass_tip", 1.0) if ref else 1.0)
         taper_stiff = float(ref.get("rbs_taper_stiffness_tip", 1.0) if ref else 1.0)
@@ -1355,8 +1389,6 @@ if bpy is not None:
                 body["rbs_base_swing_rad"] = base_swing
             if mask & CHAIN_MASK_MAX_TWIST:
                 body["rbs_base_twist_rad"] = base_twist
-            if mask & CHAIN_MASK_COLLISION_MASK:
-                rb.collision_collections = _mask_to_bits(col_mask)
             seg_stiff = _lerp_taper(stiff_ui, taper_stiff, t, min_value=0.1, max_value=100.0)
             seg_sw, seg_tw = _clamp_swing_twist_rad(_lerp_taper(base_swing, taper_swing, t, min_value=0.0), base_twist)
             idx_by_name[body.name] = i
@@ -1478,8 +1510,11 @@ if bpy is not None:
                     touched += 1
 
         chain_patches = msg.get("chainPatches") or []
+        changed_layers = set()
         for idx, cp in enumerate(chain_patches):
-            touched += _apply_chain_patch_blender(arm, settings, cp, sync_settings=(idx == 0))
+            touched += _apply_chain_patch_blender(
+                arm, settings, cp, sync_settings=(idx == 0), changed_layers=changed_layers
+            )
 
         for bp in msg.get("bodyPatches") or []:
             m = int(bp.get("mask", 0))
@@ -1501,8 +1536,11 @@ if bpy is not None:
                 rb.restitution = max(0.0, min(1.0, float(bp.get("restitution", rb.restitution))))
             if m & BODY_MASK_FOLLOW_STRENGTH:
                 obj["rbs_follow_strength"] = max(0.0, min(1.0, float(bp.get("followStrength", 0.5))))
-            if m & BODY_MASK_LAYER_MASK:
-                rb.collision_collections = _mask_to_bits(int(bp.get("collisionLayerMask", 0)))
+            if m & BODY_MASK_LAYER_MASK and obj.get("rbs_kind") == "BODY":
+                layers = tuple(_mask_to_bits(int(bp.get("collisionLayerMask", 0))))
+                if tuple(rb.collision_collections) != layers:
+                    _apply_layers_to_objects((obj,), layers)
+                    changed_layers.add(obj.get("rbs_chain_id", ""))
             if m & BODY_MASK_LIMIT_DISTANCE:
                 lim = float(bp.get("limitMaxDistance", -1.0))
                 for c in obj.constraints:
@@ -1558,10 +1596,13 @@ if bpy is not None:
                 margin = max(0.0, float(colp.get("margin", 0.0)))
                 rb.use_margin = margin > 0.0
                 rb.collision_margin = margin
-            if m & COLLIDER_MASK_LAYER_MASK:
-                rb.collision_collections = _mask_to_bits(int(colp.get("collisionLayerMask", 0)))
+            if m & COLLIDER_MASK_LAYER_MASK and obj.get("rbs_kind") == "COLLIDER":
+                _apply_layers_to_objects((obj,), _mask_to_bits(int(colp.get("collisionLayerMask", 0))))
             touched += 1
 
+        if changed_layers:
+            # Refresh once after all patches so explicit collider overrides already take precedence.
+            _sync_collider_layers(arm.name)
         if touched > 0:
             try:
                 context.view_layer.update()
@@ -1595,11 +1636,17 @@ if bpy is not None:
             cids = _selected_chain_ids(context, arm)
         except Exception:
             cids = []
+        collider_only = False
         if not cids:
             # Fallback: if the armature only has a single chain, update it seamlessly
             seen = set()
+            selected = set(_selected_bone_names(context, arm))
             for obj in bpy.data.objects:
-                if obj.get("rbs_generated") and obj.get("rbs_armature") == arm.name and obj.get("rbs_kind") == "BODY":
+                if not obj.get("rbs_generated") or obj.get("rbs_armature") != arm.name:
+                    continue
+                if obj.get("rbs_kind") == "COLLIDER" and obj.get("rbs_bone") in selected:
+                    collider_only = True
+                elif obj.get("rbs_kind") == "BODY":
                     cid = str(obj.get("rbs_chain_id", "") or "")
                     if cid:
                         seen.add(cid)
@@ -1625,9 +1672,13 @@ if bpy is not None:
         ):
             if field not in mixed:
                 mask |= bit
+        if collider_only:
+            # The Apply Layers operator will set just the selected collider.
+            mask &= ~CHAIN_MASK_COLLISION_MASK
         if mask == 0:
             return
         col_mask = bits_to_collision_mask(settings.chain_collision_layers, _MAX_COLLISION_BITS)
+        changed_layers = set()
         for cid in cids:
             _apply_chain_patch_blender(arm, settings, {
                 "chainId": cid,
@@ -1643,7 +1694,12 @@ if bpy is not None:
                 "maxSwingRad": float(settings.max_swing_angle),
                 "maxTwistRad": float(settings.max_twist_angle),
                 "collisionMask": col_mask,
-            }, sync_settings=False)
+            }, sync_settings=False, changed_layers=changed_layers)
+        if changed_layers:
+            _sync_collider_layers(arm.name)
+            if getattr(settings, "gpu_preview_active", False):
+                from .gpu_solver import hot_reload_active_gpu_params
+                hot_reload_active_gpu_params(context, armature=arm)
         notify_livelink_dirty("PARAM")
 
     class _BlenderLiveLinkSession:
@@ -1725,9 +1781,10 @@ if bpy is not None:
             payload, _issues = collect_armature_rbsb(
                 context,
                 arm,
-                include_vanilla=bool(getattr(settings, "unity_include_vanilla", True)) if settings else True,
+                include_vanilla=bool(getattr(settings, "unity_include_vanilla", False)),
                 pose_source=str(getattr(settings, "unity_pose_source", "INITIAL")) if settings else "INITIAL",
                 convention=str(getattr(settings, "unity_convention", "GLTF_FRONT_MINUS_Y")) if settings else "GLTF_FRONT_MINUS_Y",
+                validate=False,
             )
             snap = _collect_fast_snapshot(context.scene, arm)
             self.tracker.last_snapshot = snap

@@ -187,14 +187,9 @@ class AYARBS_OT_create_ik_chain(bpy.types.Operator):
         constraint.influence = 1.0
         _restore_ik_colliders(arm)
 
-        # Restore the pre-existing selection on the pose bones: Blender 5.x
-        # removed Bone.select, so writing to the data bones would silently do
-        # nothing and leave the operator's selection un-restored.
+        # Restore selection on Blender 5.2 pose bones before leaving Pose Mode.
         for pose_bone in arm.pose.bones:
-            _set_bone_selected(
-                pose_bone,
-                pose_bone.name == target_name or pose_bone.name in selected_names,
-            )
+            pose_bone.select = pose_bone.name == target_name or pose_bone.name in selected_names
         if target_data is not None:
             arm.data.bones.active = target_data
         if old_mode != "POSE":

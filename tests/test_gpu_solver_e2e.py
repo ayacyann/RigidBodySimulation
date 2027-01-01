@@ -1,4 +1,4 @@
-"""Headless Blender 4.2 / 5.2 accuracy, parity & performance suite for gpu_solver.py.
+"""Headless Blender 5.2 accuracy, parity & performance suite for gpu_solver.py.
 
 On Blender 5.2 LTS (with ``gpu.init()``), compiles and runs ALL 6 GLSL RGBA32F
 compute shaders on the real GPU and verifies:
@@ -7,11 +7,9 @@ compute shaders on the real GPU and verifies:
   3. Capsule collider anti-tunneling & resting contact stability
   4. Multi-point Box-Ground contact stability (flat box settles level without NaN)
   5. 1,000 dynamic bodies x 10 substeps (Balanced) real GPU frame time benchmark
-  6. Fast batch GPU Bake-to-Keyframes writing PoseBone quaternion F-Curves
+  6. GPU cache playback, then explicit PoseBone quaternion keyframe writing
   7. ``XPBD_GPU`` direct ``xpbdParams`` passthrough inside exported ``.rbsb``
 
-On Blender 4.2 LTS ``--background`` (no ``gpu.init()``), automatically exercises
-the identical NumPy fallback, legacy Action F-Curves, and ``.rbsb`` passthrough.
 """
 
 from __future__ import annotations
@@ -84,9 +82,8 @@ def main():
     from RigidBodySimulation.modules import unity_bridge as ub
 
     has_gpu = gs._ensure_gpu_context()
-    is_52 = bpy.app.version >= (5, 0, 0)
-    if is_52:
-        assert has_gpu, "Expected native GPU compute support via gpu.init() on Blender 5.2+"
+    assert bpy.app.version[:2] == (5, 2)
+    assert has_gpu, "Expected native GPU compute support via gpu.init() on Blender 5.2"
 
     # 1. Free-fall accuracy check: t = 0.5 s => z = 5.0 - 0.5 * 9.81 * 0.25 = 3.77375 m
     p_ff = _make_single_body_problem(gs.SHAPE_SPHERE, (0.05, 0.0, 0.0, 0.0), z0=5.0)
@@ -237,7 +234,9 @@ def main():
         assert ws["xpbdParams"]["enabled"] is True
         assert abs(ws["xpbdParams"]["angStiffnessScale"] - 0.0125) < 1e-6
 
-    # 7. Fast batch GPU Bake-to-Keyframes E2E + quaternion hemisphere & adjacent-frame smoothness
+    # 7. GPU cache preview and key writing + quaternion hemisphere & adjacent-frame smoothness
+    from RigidBodySimulation.modules import gpu_cache
+
     settings.gpu_quality_preset = "BALANCED"
     settings.bake_frame_start = 1
     settings.bake_frame_end = 15
@@ -254,7 +253,25 @@ def main():
     rbw = bpy.context.scene.rigidbody_world
     if rbw is not None:
         assert bool(rbw.enabled) is False, "Expected Bullet paused while live XPBD preview was active from step 6"
-    assert bpy.ops.rbs.gpu_bake_to_frames() == {"FINISHED"}
+    assert bpy.ops.rbs.gpu_bake_to_frames() == {"CANCELLED"}
+    path = arm.pose.bones["Hair_02"].path_from_id() + ".rotation_quaternion"
+    original_action = arm.animation_data.action
+    assert gs._get_action_fcurves(original_action, arm).find(path) is None
+    assert bpy.ops.rbs.bake_cache() == {"FINISHED"}
+    info = gs.gpu_bake_cache_info(bpy.context)
+    assert (info["frame_start"], info["frame_end"]) == (1, 15)
+    assert isinstance(info["bones"], tuple)
+    assert {"Hair_02", "Hair_03"} <= set(info["bones"]) <= {"Hair_01", "Hair_02", "Hair_03"}, info
+    assert gpu_cache.is_playing(bpy.context.scene)
+    assert gs._ACTIVE_SESSION is None
+    assert arm.animation_data.action == original_action
+    assert gs._get_action_fcurves(original_action, arm).find(path) is None
+    preview = []
+    for frame in range(1, 16):
+        bpy.context.scene.frame_set(frame)
+        preview.append(arm.pose.bones["Hair_02"].rotation_quaternion.copy())
+    assert bpy.ops.rbs.bake_to_frames() == {"FINISHED"}
+    assert not gpu_cache.is_playing(bpy.context.scene)
     if rbw is not None:
         assert bool(rbw.enabled) is True, "rigidbody_world.enabled not restored to True after XPBD bake stopped preview"
     action = arm.animation_data.action
@@ -265,8 +282,10 @@ def main():
     prev_q = None
     max_baked_drot = 0.0
     for ki in range(15):
+        assert all(f.keyframe_points[ki].co.x == ki + 1 for f in fc_ch)
         qv = np.array([float(fc_ch[c].keyframe_points[ki].co[1]) for c in range(4)], dtype=np.float64)
         qv /= max(float(np.linalg.norm(qv)), 1e-12)
+        np.testing.assert_allclose(qv, preview[ki], atol=2e-5, rtol=0)
         if prev_q is not None:
             raw_dot = float(np.dot(qv, prev_q))
             assert raw_dot >= -1e-4, f"Baked quaternion sign flip at key {ki}: dot={raw_dot:.4f}"
@@ -274,6 +293,11 @@ def main():
             max_baked_drot = max(max_baked_drot, drot)
         prev_q = qv
     assert max_baked_drot < 18.0, f"Baked F-Curve jumped excessively: {max_baked_drot:.2f} deg/frame"
+    assert bpy.ops.rbs.delete_frames_bake() == {"FINISHED"}
+    assert gpu_cache.is_playing(bpy.context.scene)
+    assert bpy.ops.rbs.delete_bake() == {"FINISHED"}
+    assert gs.gpu_bake_cache_info(bpy.context) is None
+    settings.solver_backend = "BULLET_CPU"
 
     # 8. Inter-frame displacement, rotation & acceleration continuity (anti-jump regression suite)
     def _measure_chain_continuity(arm_obj, bone_names, frames):
@@ -758,8 +782,31 @@ def main():
     sc_u.rbs_settings.distance_limit_match_mode = "SELECTED_PAIR"
     bridge_e2e._select_pose_bones(ao_u, ["Strand_L_2", "Hip"])
     assert bpy.ops.rbs.add_distance_limit() == {"FINISHED"}
-    bake_u = gs.bake_gpu_xpbd_to_frames(bpy.context, ao_u, 1, 10, preroll=0, step=1, prefer_gpu=True)
-    assert bake_u["frames"] == 10 and bake_u["bones"] > 0
+    settings_u = sc_u.rbs_settings
+    settings_u.solver_backend = "XPBD_GPU"
+    settings_u.bake_frame_start = 1
+    settings_u.bake_frame_end = 10
+    settings_u.bake_preroll_frames = 0
+    settings_u.frames_bake_step = 1
+    assert bpy.ops.rbs.bake_cache() == {"FINISHED"}
+    info_u = gs.gpu_bake_cache_info(bpy.context)
+    assert (info_u["frame_start"], info_u["frame_end"]) == (1, 10)
+    assert isinstance(info_u["bones"], tuple) and "Strand_L_2" in info_u["bones"]
+    assert gpu_cache.is_playing(sc_u)
+    assert bpy.ops.rbs.bake_to_frames() == {"FINISHED"}
+    assert not gpu_cache.is_playing(sc_u)
+    action_u = ao_u.animation_data.action
+    curves_u = gs._get_action_fcurves(action_u, ao_u)
+    for name in info_u["bones"]:
+        path_u = ao_u.pose.bones[name].path_from_id() + ".rotation_quaternion"
+        for channel in range(4):
+            curve = curves_u.find(path_u, index=channel)
+            assert curve is not None
+            assert tuple(key.co.x for key in curve.keyframe_points) == tuple(range(1, 11))
+    assert bpy.ops.rbs.delete_frames_bake() == {"FINISHED"}
+    assert bpy.ops.rbs.delete_bake() == {"FINISHED"}
+    assert gs.gpu_bake_cache_info(bpy.context) is None
+    settings_u.solver_backend = "BULLET_CPU"
     bridge_e2e._select_pose_bones(ao_u, ["Strand_L_2", "Hip"])
     assert bpy.ops.rbs.remove_distance_limit_selected() == {"FINISHED"}
     assert len(core_mod._armature_distance_limits_cached(ao_u)) == 0
@@ -1069,6 +1116,7 @@ def main():
     bb_sep = float(bb_pgp[1, 0] - bb_pgp[0, 0])
     bb_par = float(np.max(np.abs(bb_pnp - bb_pgp)))
     assert bb_sep > 0.038, f"Dynamic bodies did not separate: {bb_sep:.4f}"
+    assert bb_sep < 0.041, f"Overlap correction launched stationary bodies: {bb_sep:.4f}"
     assert bb_par < 1e-3, f"Body-body collision GPU/NumPy parity diverged: {bb_par:.6f}"
     bb_np.dispose()
     bb_gp.dispose()

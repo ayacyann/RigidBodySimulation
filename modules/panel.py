@@ -8,7 +8,7 @@ High-cohesion, low-coupling workflow architecture (1 root + 7 child panels):
   - 1. `AYARBS_PT_chain`         ("Rigid-Body Bone Chain")    — presets/params/layers
   - 2. `AYARBS_PT_colliders`     ("Bone Colliders")           — passive bone shapes
   - 3. `AYARBS_PT_rig_tools`     ("Auxiliary Rig Constraints")— damped follow, IK, rot transfer
-  - 4. `AYARBS_PT_bake`          ("Bake & Keyframes")         — shared range + adaptive bake
+  - 4. `AYARBS_PT_bake`          ("Bake & Keyframes")         — one layout for both solvers
   - 5. `AYARBS_PT_unity_bridge`  ("Unity GPU Bridge")         — grouped export & validation
   - 6. `AYARBS_PT_remove_all`    ("Cleanup & Delete")         — isolated danger zone
 
@@ -18,6 +18,8 @@ subsurf modifier lookups remain cached inside ``core`` / ``chain`` so 3D View
 redraws never trigger per-frame full-scene scans.
 """
 
+from . import bake as bake_ops, segments
+from .bake import bake_cache_info, has_bake
 from .chain import _bound_subsurf_modifiers, _has_bound_applicable_modifiers
 from .core import *
 from .selection_sync import (
@@ -137,6 +139,10 @@ def _draw_viewport_toolbar(parent, context, arm, settings, xpbd_active):
     )
 
 
+def _cache_label(cache):
+    return {"BULLET_CPU": "CPU", "XPBD_GPU": "GPU", "NUMPY_CPU": "XPBD (NumPy)"}[cache["backend"]]
+
+
 def _draw_bullet_solver_section(layout, context, settings):
     """Bullet (CPU) solver parameters and reset action."""
     col = layout.column(align=True)
@@ -147,18 +153,24 @@ def _draw_bullet_solver_section(layout, context, settings):
 
     col.separator(factor=0.5)
     world = getattr(context.scene, "rigidbody_world", None)
-    cache = _rigid_body_cache_point_cache(context.scene)
-    is_baked = bool(getattr(cache, "is_baked", False))
+    is_baked = has_bake(context.scene)
+    it_row.enabled = not is_baked
+    drape = col.row(align=True)
+    drape.enabled = not is_baked and not settings.frames_bake_running
+    drape.prop(settings, "bullet_natural_drape", text=_ui_text(context, "CPU 自然垂落", "Natural drape (CPU)"))
     status_row = col.row(align=True)
-    if world is None:
+    if is_baked:
+        status_row.label(text=_ui_text(context, "共享缓存已烘焙", "Shared cache baked"), icon="CHECKMARK")
+    elif world is None:
         status_row.label(text=_ui_text(context, "尚未创建刚体世界", "No rigid-body world"), icon="INFO")
     elif not world.enabled:
-        status_row.label(text=_ui_text(context, "刚体世界已停用", "Rigid-body world disabled"), icon="PAUSE")
-    elif is_baked:
-        status_row.label(text=_ui_text(context, "缓存已烘焙", "Cache is baked"), icon="CHECKMARK")
+        status_row.prop(world, "enabled", text=_ui_text(context, "启用刚体世界", "Enable rigid-body world"),
+                        icon="PLAY", toggle=True)
     else:
-        status_row.label(text=_ui_text(context, "实时解算（未烘焙）", "Live solve (unbaked)"), icon="PLAY")
-    status_row.operator(
+        status_row.label(text=_ui_text(context, "逐帧模拟（未烘焙）", "Live solve (every frame)"), icon="PLAY")
+    reset = status_row.row(align=True)
+    reset.enabled = not is_baked
+    reset.operator(
         "rbs.reset_body_positions",
         text=_ui_text(context, "重置位置", "Reset"),
         icon="FILE_REFRESH",
@@ -167,6 +179,7 @@ def _draw_bullet_solver_section(layout, context, settings):
 
 def _draw_gpu_solver_section(layout, context, settings):
     """XPBD (GPU) live preview controls and collapsible Unity calibration."""
+    cached = has_bake(context.scene)
     col = layout.column(align=True)
     col.prop(settings, "gpu_quality_preset", text=_ui_text(context, "质量预设", "Preset"))
     if settings.gpu_quality_preset == "CUSTOM":
@@ -187,18 +200,24 @@ def _draw_gpu_solver_section(layout, context, settings):
 
     col.separator(factor=0.5)
     act_row = col.row(align=True)
+    windows = segments.written_ranges(context.scene, context.object)
+    act_row.enabled = not cached and not settings.frames_bake_running
+    toggle = act_row.row(align=True)
+    toggle.enabled = settings.gpu_preview_active or not segments.overlap(windows, segments.requested(settings))
     toggle_label = (
         _ui_text(context, "停止 GPU 预览", "Stop GPU")
         if settings.gpu_preview_active
         else _ui_text(context, "启动 GPU 预览", "Start GPU")
     )
-    act_row.operator(
+    toggle.operator(
         "rbs.gpu_toggle_preview",
         text=toggle_label,
         icon="PAUSE" if settings.gpu_preview_active else "PLAY",
         depress=bool(settings.gpu_preview_active),
     )
-    act_row.operator(
+    reset = act_row.row(align=True)
+    reset.enabled = not segments.overlap(windows, segments.requested(settings))
+    reset.operator(
         "rbs.gpu_reset_state",
         text=_ui_text(context, "重置姿态", "Reset"),
         icon="LOOP_BACK",
@@ -220,7 +239,7 @@ def _draw_gpu_solver_section(layout, context, settings):
         r2.prop(settings, "gpu_damping_scale", text=_ui_text(context, "阻尼", "Damp"))
         r2.prop(settings, "gpu_inertia_inflation", text=_ui_text(context, "惯性下限", "Inertia"))
 
-    if settings.gpu_preview_active or settings.gpu_active_backend:
+    if not cached and (settings.gpu_preview_active or settings.gpu_active_backend):
         info = layout.box()
         if settings.gpu_preview_active:
             rbw = getattr(context.scene, "rigidbody_world", None)
@@ -450,83 +469,123 @@ def _draw_shared_frame_range(parent, context, settings):
     prow.operator("rbs.sync_scene_frame_range", text=_ui_text(context, "同步时间轴", "Sync"), icon="PREVIEW_RANGE")
 
 
-def _draw_bullet_cache_box(parent, context, settings):
-    """Bullet point-cache baking and duration estimator."""
-    cache = _rigid_body_cache_point_cache(context.scene)
-    world = getattr(context.scene, "rigidbody_world", None)
-    is_baked = bool(getattr(cache, "is_baked", False))
-    is_baking = bool(getattr(cache, "is_baking", False))
+def _draw_segment_controls(layout, context, settings, windows, current, blocked):
+    scene, arm = context.scene, context.object
+    candidates = segments.navigation(scene, arm)
+    if not windows and len(candidates) <= 1:
+        if blocked:
+            layout.label(text=blocked, icon="ERROR")
+        else:
+            layout.label(text=_ui_text(
+                context, f"分段烘焙 · 共 1 段 · 第 {current[0]}–{current[1]} 帧",
+                f"Segment Bake · 1 segment · Frames {current[0]}–{current[1]}",
+            ), icon="NLA")
+        return
+    box = layout.column(align=True)
+    title = _ui_text(context, f"分段烘焙 · 共 {len(candidates)} 段", f"Segment Bake · {len(candidates)} segments")
+    if windows:
+        title += _ui_text(context, f" · 已写入 {len(windows)} 段", f" · {len(windows)} written")
+    if current in candidates:
+        title += f"  ·  {candidates.index(current) + 1} / {len(candidates)}"
+    box.label(text=title, icon="NLA")
+    row = box.row(align=True)
+    for direction, zh, en, icon in (
+            ("PREVIOUS", "上一段", "Previous", "TRIA_LEFT"),
+            ("CURRENT", "定位本段", "At Frame", "TIME"),
+            ("NEXT", "下一段", "Next", "TRIA_RIGHT")):
+        sub = row.row(align=True)
+        sub.enabled = segments.navigate(scene, arm, direction) is not None
+        sub.operator("rbs.bake_segment", text=_ui_text(context, zh, en), icon=icon).direction = direction
+    if blocked:
+        box.label(text=blocked, icon="ERROR")
+    elif current in windows:
+        label = _ui_text(context, f"已写入 {current[0]}–{current[1]} 帧", f"Written {current[0]}–{current[1]}")
+        if segments.navigate(scene, arm, "NEXT") is not None:
+            label += _ui_text(context, "，可切换到下一段", ". Select the next segment.")
+        box.label(text=label, icon="CHECKMARK")
+    elif settings.bake_preroll_frames:
+        box.label(text=_ui_text(
+            context, f"仅写入 {current[0]}–{current[1]} 帧，预热不写键",
+            f"Write {current[0]}–{current[1]} only. Preroll excluded.",
+        ), icon="INFO")
 
+
+def _draw_cache_box(parent, context, settings, cache, has_keys, is_baking, replaceable=False):
+    """Keep the original Bullet layout for both devices and show the actual source."""
     box = parent.box()
-    if world is None:
-        box.label(text=_ui_text(context, "Bullet 缓存：尚未创建刚体世界", "Cache: No world yet"), icon="INFO")
-    elif is_baking:
-        box.label(text=_ui_text(context, "Bullet 缓存：正在烘焙…", "Cache: Baking…"), icon="TIME")
-    elif is_baked:
-        box.label(text=_ui_text(context, "Bullet 缓存：已烘焙", "Cache: Baked"), icon="CHECKMARK")
+    backend = cache["backend"] if cache else settings.solver_backend
+    source = {"BULLET_CPU": "Bullet", "XPBD_GPU": "XPBD", "NUMPY_CPU": "XPBD (NumPy)"}.get(backend, backend)
+    if is_baking:
+        status, icon = _ui_text(context, "正在烘焙…", "Baking…"), "TIME"
+    elif cache:
+        status, icon = _ui_text(context, "已烘焙", "Baked"), "CHECKMARK"
+        if cache.get("empty"):
+            status, icon = _ui_text(context, "缓存为空，请删除缓存后重烘", "Empty cache, delete and rebake"), "ERROR"
+        elif not cache["on_target"]:
+            status += f" ({getattr(cache['armature'], 'name', '?')})"
+        elif replaceable:
+            status = _ui_text(context, "上段已写入，可续烘", "Previous segment written")
+        elif not cache["playing"] and not has_keys:
+            status, icon = _ui_text(context, "回放已暂停", "Playback paused"), "PAUSE"
+    elif backend == "BULLET_CPU" and context.scene.rigidbody_world is None:
+        status, icon = _ui_text(context, "尚未创建刚体世界", "No world yet"), "INFO"
     else:
-        box.label(text=_ui_text(context, "Bullet 缓存：未烘焙", "Cache: Not baked"), icon="INFO")
+        status, icon = _ui_text(context, "未烘焙", "Not baked"), "INFO"
+    box.label(text=_ui_text(context, f"{source} 缓存：{status}", f"{source} cache: {status}"), icon=icon)
 
-    brow = box.row(align=True)
-    brow.enabled = not is_baking
-    brow.operator("rbs.bake_cache", text=_ui_text(context, "烘焙缓存", "Bake Cache"), icon="PHYSICS", depress=is_baked)
-    brow.operator("rbs.delete_bake", text=_ui_text(context, "删除缓存", "Delete"), icon="TRASH")
+    row = box.row(align=True)
+    row.enabled = not is_baking and not settings.frames_bake_running
+    bake = row.row(align=True)
+    bake.enabled = (not cache or replaceable) and not has_keys
+    bake.operator("rbs.bake_cache", text=_ui_text(context, "烘焙缓存", "Bake Cache"), icon="PHYSICS", depress=bool(cache))
+    delete = row.row(align=True)
+    delete.enabled = bool(cache)
+    delete.operator("rbs.delete_bake", text=_ui_text(context, "删除缓存", "Delete Cache"), icon="TRASH")
 
-    erow = box.row(align=True)
-    erow.enabled = not is_baking
-    erow.operator(
+    estimate = box.row(align=True)
+    estimate.enabled = not (cache or is_baking or settings.frames_bake_running or has_keys)
+    estimate.operator(
         "rbs.estimate_bake",
         text=_ui_text(context, "预估耗时（预烘 5-10 帧）", "Estimate (5-10 frames)"),
         icon="TIME",
     )
-
-    if settings.bake_frame_seconds > 0.0:
+    if settings.bake_frame_seconds > 0.0 and settings.bake_estimate_signature == bake_ops.bake_estimate_signature(context):
         fps = 1.0 / settings.bake_frame_seconds
-        fps_label = _ui_text(context, f"{fps:.1f}帧/秒", f"{fps:.1f} fps")
-        detail = f"{fps_label} · {settings.bake_estimate_text}" if settings.bake_estimate_text else fps_label
+        speed = _ui_text(context, f"{fps:.1f}帧/秒", f"{fps:.1f} fps")
+        detail = f"{speed} · {settings.bake_estimate_text}" if settings.bake_estimate_text else speed
         box.label(text=_ui_text(context, f"预估：{detail}", f"Est: {detail}"), icon="TIME")
-        if cache is not None:
-            sig = _bake_estimate_signature(context.scene, cache.frame_start, cache.frame_end, world)
-            if settings.bake_estimate_signature and settings.bake_estimate_signature != sig:
-                box.label(
-                    text=_ui_text(context, "参数或范围已改，请重新预估", "Changed - re-estimate"),
-                    icon="ERROR",
-                )
-    return is_baking
 
 
-def _draw_keyframe_bake_box(parent, context, settings, is_baking, is_gpu_mode):
-    """Unified keyframe bake box highlighting the active backend first."""
+def _draw_keyframe_bake_box(parent, context, settings, is_baking, cache, has_keys, matches, has_chains,
+                            *, prior=False, blocked=False, replaceable=False):
     frames_running = bool(settings.frames_bake_running)
     box = parent.box()
     box.label(text=_ui_text(context, "骨骼关键帧烘焙", "Bone Keyframe Bake"), icon="KEYFRAME_HLT")
+    can_write = bool(matches and cache["on_target"] and cache["playing"] and not has_keys)
+    frow = box.row(align=True)
+    frow.enabled = not is_baking and not frames_running
+    write_row = frow.row(align=True)
+    write_row.enabled = can_write and not blocked
+    write_row.operator("rbs.bake_to_frames", text=_ui_text(context, "烘焙关键帧", "Bake Keys"), icon="KEYFRAME")
+    delete_row = frow.row(align=True)
+    delete_row.enabled = has_keys and not blocked
+    delete_row.operator("rbs.delete_frames_bake", text=_ui_text(context, "删除本段键", "Delete Segment Keys"), icon="TRASH")
+    # Old files can have dense position samples and muted drivers without a bake record.
+    chain_delete = box.row(align=True)
+    chain_delete.enabled = not (is_baking or frames_running or blocked) and (has_keys or (has_chains and not prior))
+    chain_delete.operator(
+        "rbs.delete_rigid_chain_frames",
+        text=_ui_text(context, "清除链烘焙键并恢复物理", "Clear Baked Chain Keys and Resume Physics"),
+        icon="KEY_DEHLT",
+    )
 
-    if is_gpu_mode:
-        gpu_row = box.row(align=True)
-        gpu_row.scale_y = 1.15
-        gpu_row.enabled = not is_baking and not frames_running
-        gpu_row.operator(
-            "rbs.gpu_bake_to_frames",
-            text=_ui_text(context, "GPU 极速烘焙关键帧", "GPU Batch Bake Keys"),
-            icon="KEYTYPE_KEYFRAME_VEC",
-        )
-        del_row = box.row(align=True)
-        del_row.enabled = not is_baking and not frames_running
-        del_row.prop(settings, "frames_bake_step", text=_ui_text(context, "步长", "Step"))
-        del_row.operator("rbs.delete_frames_bake", text=_ui_text(context, "删除关键帧", "Delete Keys"), icon="TRASH")
-    else:
-        frow = box.row(align=True)
-        frow.enabled = not is_baking and not frames_running
-        frow.operator("rbs.bake_to_frames", text=_ui_text(context, "烘焙关键帧", "Bake Keys"), icon="KEYFRAME")
-        frow.operator("rbs.delete_frames_bake", text=_ui_text(context, "删除关键帧", "Delete Keys"), icon="TRASH")
-
-        crow = box.row(align=True)
-        crow.enabled = not is_baking and not frames_running
-        crow.operator(
-            "rbs.bake_cache_and_frames",
-            text=_ui_text(context, "一键：缓存并转关键帧", "Bake Cache & Keys"),
-            icon="REC",
-        )
+    combined = box.row(align=True)
+    combined.enabled = not (is_baking or frames_running or has_keys or blocked) and (not cache or can_write or replaceable)
+    combined.operator(
+        "rbs.bake_cache_and_frames",
+        text=_ui_text(context, "一键：缓存并转关键帧", "Bake Cache & Keys"),
+        icon="REC",
+    )
 
     opt_hdr = box.row()
     opt_open = bool(settings.show_frames_bake_options)
@@ -541,16 +600,25 @@ def _draw_keyframe_bake_box(parent, context, settings, is_baking, is_gpu_mode):
         ocol = box.column(align=True)
         ocol.enabled = not frames_running
         ocol.prop(settings, "frames_bake_scope", text=_ui_text(context, "范围", "Scope"))
-        if not is_gpu_mode:
-            ocol.prop(settings, "frames_bake_step", text=_ui_text(context, "采样步长", "Frame Step"))
+        ocol.prop(settings, "frames_bake_step", text=_ui_text(context, "采样步长", "Frame Step"))
         orow = ocol.row(align=True)
         orow.prop(settings, "frames_bake_rotation_only", text=_ui_text(context, "仅旋转", "Rot Only"), toggle=True)
-        orow.prop(settings, "frames_bake_new_action", text=_ui_text(context, "新动作", "New Action"), toggle=True)
+        action = orow.row(align=True)
+        action.enabled = not prior
+        label = _ui_text(context, "沿用动作", "Same Action") if prior else _ui_text(context, "新动作", "New Action")
+        action.prop(settings, "frames_bake_new_action", text=label, toggle=True)
+        cleanup = ocol.row(align=True)
+        cleanup.enabled = has_chains and not (is_baking or has_keys or prior)
+        cleanup.operator(
+            "rbs.cleanup_chain_location_keys",
+            text=_ui_text(context, "仅清理残留位置键…", "Clean Position Keys Only…"),
+            icon="BRUSH_DATA",
+        )
 
-    if frames_running or settings.frames_bake_status:
+    if frames_running:
         stop_row = box.row(align=True)
-        stop_row.enabled = frames_running
         stop_row.operator("rbs.stop_frames_bake", text=_ui_text(context, "停止关键帧烘焙", "Stop Bake"), icon="CANCEL")
+    if frames_running or (settings.frames_bake_status and (has_keys or not prior)):
         prow = box.row()
         prow.progress(factor=settings.frames_bake_progress, type="BAR", text=settings.frames_bake_status)
 
@@ -583,6 +651,11 @@ class AYARBS_PT_panel(bpy.types.Panel):
         dist_suffix_zh = f" · 距离限 {len(dist_limits)}" if dist_limits else ""
         dist_suffix_en = f" · Dist {len(dist_limits)}" if dist_limits else ""
         xpbd_active = bool(getattr(settings, "gpu_preview_active", False))
+        cache = bake_cache_info(context)
+        written = segments.written_ranges(context.scene, arm)
+        playing = bool(cache and cache["on_target"] and cache["playing"]
+                       and (cache["frame_start"], cache["frame_end"]) not in written)
+        gpu_cache_visible = playing and cache["is_gpu"]
         active_backend = str(getattr(settings, "gpu_active_backend", "") or "")
 
         box = layout.box()
@@ -596,7 +669,10 @@ class AYARBS_PT_panel(bpy.types.Panel):
         )
 
         status_row = box.row(align=True)
-        if xpbd_active:
+        if playing:
+            tag = _cache_label(cache)
+            status_row.label(text=_ui_text(context, f"状态：{tag} 缓存回放", f"Mode: {tag} Cache Playback"), icon="PLAY")
+        elif xpbd_active:
             tag = "XPBD (GPU)" if active_backend == "XPBD_GPU" else "XPBD (GPU 回退)"
             status_row.label(
                 text=_ui_text(context, f"状态：{tag} 实时中", "Mode: XPBD (GPU) Live"),
@@ -624,7 +700,7 @@ class AYARBS_PT_panel(bpy.types.Panel):
             )
 
         mute_sub = status_row.row(align=True)
-        mute_sub.enabled = bodies > 0 and not has_baked_frames and not xpbd_active
+        mute_sub.enabled = bodies > 0 and not has_baked_frames and not xpbd_active and not gpu_cache_visible
         mute_sub.operator(
             "rbs.toggle_physics_mute",
             text=_ui_text(context, "恢复" if physics_muted else "静音", "Unmute" if physics_muted else "Mute"),
@@ -634,15 +710,15 @@ class AYARBS_PT_panel(bpy.types.Panel):
 
         # Single canonical backend toggle (adaptive child panels follow this state)
         solver_row = box.row(align=True)
-        solver_row.enabled = not has_baked_frames
+        solver_row.enabled = not settings.frames_bake_running and not _rigid_body_cache_is_baking(context.scene)
         solver_row.prop(settings, "solver_backend", expand=True)
 
-        if xpbd_active:
+        if xpbd_active and not gpu_cache_visible:
             perf_text = str(getattr(settings, "gpu_perf_summary", "") or "")
             if perf_text:
                 box.label(text=perf_text, icon="TIME")
 
-        _draw_viewport_toolbar(layout, context, arm, settings, xpbd_active)
+        _draw_viewport_toolbar(layout, context, arm, settings, xpbd_active or gpu_cache_visible)
 
 
 class AYARBS_PT_solver(_RbsChildPanel, bpy.types.Panel):
@@ -746,26 +822,40 @@ class AYARBS_PT_bake(_RbsChildPanel, bpy.types.Panel):
 
     def draw(self, context):
         settings = context.scene.rbs_settings
-        is_gpu_mode = str(settings.solver_backend) == "XPBD_GPU"
         layout = self.layout
+        cache = bake_cache_info(context)
+        is_baking = _rigid_body_cache_is_baking(context.scene)
+        stats = _armature_stats_cached(context.object, context.scene)
+        windows = segments.written_ranges(context.scene, context.object)
+        current = segments.requested(settings)
+        has_keys = current in windows
+        blocked = segments.append_error(context.scene, context.object, current) if not has_keys else ""
+        if windows and not segments.binding_matches(context.scene, context.object):
+            blocked = _ui_text(context, "请切回首段的动作与槽位", "Restore the baked Action and slot")
+        matches = cache and (cache["frame_start"], cache["frame_end"]) == current
+        committed = bake_ops.cache_written(context.scene, context.object, cache)
+        replaceable = committed and not matches
+        range_box = layout.column()
+        range_box.enabled = not (is_baking or settings.frames_bake_running or (matches and not committed))
+        _draw_shared_frame_range(range_box, context, settings)
+        _draw_segment_controls(range_box, context, settings, windows, current, blocked)
 
-        _draw_shared_frame_range(layout, context, settings)
-
-        if is_gpu_mode:
-            cache = _rigid_body_cache_point_cache(context.scene)
-            is_baking = bool(getattr(cache, "is_baking", False))
-            _draw_keyframe_bake_box(layout, context, settings, is_baking=is_baking, is_gpu_mode=True)
-            sec_box, sec_open = _draw_disclosure_box(
-                layout,
-                settings,
-                "show_bullet_cache_in_gpu",
-                _ui_text(context, "Bullet 缓存烘焙（备用）", "Bullet Cache (Secondary)"),
-            )
-            if sec_open:
-                _draw_bullet_cache_box(sec_box, context, settings)
-        else:
-            is_baking = _draw_bullet_cache_box(layout, context, settings)
-            _draw_keyframe_bake_box(layout, context, settings, is_baking=is_baking, is_gpu_mode=False)
+        # Old actions can contain hand-keyed chain transforms in an unwritten shot.
+        remove = range_box.column(align=True)
+        remove.enabled = bool(stats[1]) and not blocked
+        scope = remove.row(align=True)
+        scope.label(text=_ui_text(context, "删除范围", "Delete Scope"))
+        scope.prop(settings, "frames_delete_scope", expand=True)
+        remove.operator(
+            "rbs.delete_segment_chain_frames",
+            text=_ui_text(context, "删除本段刚体链关键帧…", "Delete Chain Keys in Segment…"),
+            icon="KEY_DEHLT",
+        )
+        _draw_cache_box(layout, context, settings, cache, bool(has_keys or blocked), is_baking, replaceable)
+        _draw_keyframe_bake_box(
+            layout, context, settings, is_baking, cache, has_keys, matches, bool(stats[1]),
+            prior=bool(windows), blocked=bool(blocked), replaceable=replaceable,
+        )
 
 
 class AYARBS_PT_unity_bridge(_RbsChildPanel, bpy.types.Panel):

@@ -1,17 +1,15 @@
 """Native GPU XPBD real-time rigid-body solver for Rigid Body Simulation v1.3.1.
 
 Uses Blender's built-in ``gpu.compute.dispatch`` + ``GPUShaderCreateInfo`` +
-2D ``RGBA32F`` ``GPUTexture`` (Texel SoA packing, max 4 image bindings per
-kernel — well below the verified ``max_images = 8`` ceiling on OpenGL/Vulkan/Metal
-and compatible with BOTH Blender 4.2 LTS and Blender 5.2 LTS where Python
-``gpu.types.GPUStorageBuf`` is not exposed).
+2D ``GPUTexture`` (RGBA32F data and an optional R32UI contact grid, up to
+5 images per kernel). No Python access to GPUStorageBuf is required.
 
 Runs the exact same XPBD equations, Swing-Twist conic limits, Bullet-to-XPBD
 compliance conversion, and joint relative velocity damping as Unity's
 ``RbsXpbdSolver.compute`` so Blender preview and Unity runtime match 1:1.
 
 Automatically falls back to an identical vectorized NumPy XPBD engine when no
-GPU compute context is available (e.g. Blender 4.2 ``--background`` CLI).
+GPU compute context is available in the current Blender session.
 """
 
 from __future__ import annotations
@@ -29,6 +27,10 @@ TEX_SHIFT = 10
 SHAPE_BOX = 0
 SHAPE_CAPSULE = 1
 SHAPE_SPHERE = 2
+
+# A second dispatch and image clear cost more than a short contiguous scan.
+_GPU_GRID_MIN_BODIES = 160
+_CPU_GRID_MIN_BODIES = 32
 
 JOINT_LIN_LIMIT = 1
 JOINT_ANG_LIMIT = 2
@@ -431,8 +433,48 @@ def _unpack_body_ignore_csr(body_ignore, body_count):
     return out
 
 
+def _body_contact_bounds(rows):
+    """Effective masks and conservative radii of the solver's axial segments."""
+    shape, meta = rows[:, 1], rows[:, 2]
+    masks = meta[:, 1].astype(np.uint32) & meta[:, 2].astype(np.uint32) & 0xFFFFF
+    box_reach = np.maximum(shape[:, 1], np.minimum(shape[:, 0], shape[:, 2]))
+    reach = np.where(meta[:, 0] == SHAPE_BOX, box_reach,
+                     np.where(meta[:, 0] == SHAPE_CAPSULE, shape[:, 0] + shape[:, 1], shape[:, 0]))
+    return masks, reach + rows[:, 0, 3]
+
+
+def _contact_grid_scale(masks, bounds):
+    # Contacts are closer than half a cell, so the nearest 2 cells per axis
+    # always suffice. Pad for float32 rounding at the half-cell boundary.
+    radius = float(np.max(bounds, where=masks != 0, initial=0.0))
+    return 0.25 / (radius * 1.001) if math.isfinite(radius) and radius > 0 else 0.0
+
+
+def _grid_candidates_np(positions, rows):
+    """Return a deterministic nearby-body iterator per particle, or scan small sets."""
+    if len(positions) < _CPU_GRID_MIN_BODIES:
+        return None
+    masks, bounds = _body_contact_bounds(rows)
+    scale = _contact_grid_scale(masks, bounds)
+    if not scale:
+        return None
+    scaled = positions.astype(np.float64) * scale
+    cells = {}
+    for i, xyz in enumerate(np.floor(scaled).astype(np.int64).tolist()):
+        if masks[i]:
+            cells.setdefault(tuple(xyz), []).append(i)
+    lower = np.floor(scaled - 0.5).astype(np.int64).tolist()
+
+    def candidates(i):
+        x, y, z = lower[i]
+        return sorted(j for u in (x, x + 1) for v in (y, y + 1) for w in (z, z + 1)
+                      for j in cells.get((u, v, w), ()))
+
+    return candidates
+
+
 # ---------------------------------------------------------------------------
-# NumPy CPU XPBD Solver (exact parity reference & headless 4.2 fallback)
+# NumPy CPU XPBD solver for headless sessions without a GPU context
 # ---------------------------------------------------------------------------
 
 class NumpyXpbdSolver:
@@ -466,7 +508,7 @@ class NumpyXpbdSolver:
 
     def update_static_and_joints(self, body_static_vec4, joints_vec4, joint_batches, dist_batch_start=None, has_body_collisions=None):
         self.static[:] = body_static_vec4.reshape((self.p.body_count, 4, 4))
-        self.joints[:] = joints_vec4.reshape((max(self.p.joint_count, 1), 7, 4))
+        self.joints = joints_vec4.reshape((max(self.p.joint_count, 1), 7, 4)).copy()
         self.batches = list(joint_batches)
         if dist_batch_start is not None:
             self.dist_batch_start = max(0, min(int(dist_batch_start), len(self.batches)))
@@ -736,6 +778,8 @@ class NumpyXpbdSolver:
 
             def _solve_contacts_np():
                 # Static / bone colliders + optional ground Z plane (Blender Z-up!)
+                if not n_c and not ground_enabled:
+                    return
                 for i in range(n_b):
                     inv_m = float(self.state[i, 0, 3])
                     if inv_m <= 0.0:
@@ -789,15 +833,31 @@ class NumpyXpbdSolver:
                                         acc_sv[i, 3] = math.sqrt(max(fa * 0.6, 0.0))
 
                     if cmask != 0:
+                        # Conservative radius of the axial samples. Reject distant
+                        # colliders before interpolating rotation or sampling.
+                        reach = float(spa[0]) + ma
+                        if ta == SHAPE_CAPSULE:
+                            reach += float(spa[1])
+                        elif ta == SHAPE_BOX:
+                            reach = max(float(spa[1]), min(float(spa[0]), float(spa[2]))) + ma
+                        own_bone = self.static[i, 3, 3] + 1.0
                         for ci in range(n_c):
                             col = self.cols[ci]
                             lmask = int(col[5, 2] + 0.5)
-                            if (cmask & lmask) == 0:
+                            if (cmask & lmask) == 0 or (own_bone > 0 and col[5, 3] == own_bone):
                                 continue
                             pb = col[0, :3] * (1.0 - alpha) + col[2, :3] * alpha
-                            qb = _q_nlerp(col[1], col[3], alpha)
                             tb = int(col[0, 3] + 0.5)
                             mb = float(col[2, 3])
+                            bound = reach + mb + float(col[4, 0])
+                            if tb == SHAPE_CAPSULE:
+                                bound += float(col[4, 1])
+                            elif tb == SHAPE_BOX:
+                                bound = reach + float(np.linalg.norm(col[4, :3] + mb))
+                            delta = pa - pb
+                            if float(np.dot(delta, delta)) >= bound * bound:
+                                continue
+                            qb = _q_nlerp(col[1], col[3], alpha)
                             hit, n, depth, pt_a = _collide_shapes_np(ta, pa, qa, spa, ma, tb, pb, qb, col[4], mb)
                             if hit and depth > 0.0:
                                 r_arm = pt_a - pa
@@ -810,13 +870,14 @@ class NumpyXpbdSolver:
                                     imp = n * dl
                                     dp = imp * inv_m
                                     dth = _apply_inv_i(qa, iia, np.cross(r_arm, imp))
+                                    sv = (col[2, :3] - col[0, :3]) * inv_fdt
+                                    closing = float(np.dot(self.state[i, 2, :3] - pa + sv * dt, n))
+                                    split_frac = 1.0 - min(1.0, max(0.0, closing) / eff_depth)
                                     pa += dp
                                     qa = _q_apply_ang(qa, dth)
-                                    if eff_depth > 0.0015:
-                                        split_frac = min((eff_depth - 0.0015) / eff_depth, 0.90)
+                                    if split_frac > 0.0:
                                         self.state[i, 2, :3] += dp * split_frac
                                         self.state[i, 3] = _q_apply_ang(self.state[i, 3], dth * split_frac)
-                                    sv = (col[2, :3] - col[0, :3]) * inv_fdt
                                     acc_n[i, :3] += n * dl
                                     acc_n[i, 3] += dl
                                     acc_sv[i, :3] += sv * dl
@@ -833,8 +894,9 @@ class NumpyXpbdSolver:
                 dp_acc = np.zeros((n_b, 3), dtype=np.float32)
                 dth_acc = np.zeros((n_b, 3), dtype=np.float32)
                 hit_cnt = np.zeros(n_b, dtype=np.float32)
-                max_eff = np.zeros(n_b, dtype=np.float32)
+                split_sum = np.zeros(n_b, dtype=np.float32)
                 y_local = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+                candidates = _grid_candidates_np(snap_p, self.static)
 
                 for i in range(n_b):
                     ima = float(snap_im[i])
@@ -842,7 +904,7 @@ class NumpyXpbdSolver:
                         continue
                     la_mask = int(self.static[i, 2, 1] + 0.5)
                     ca_mask = int(self.static[i, 2, 2] + 0.5)
-                    if la_mask == 0 or ca_mask == 0:
+                    if (la_mask & ca_mask) == 0:
                         continue
                     pa = snap_p[i]
                     qa = snap_q[i]
@@ -857,7 +919,7 @@ class NumpyXpbdSolver:
                     p1, q1 = pa - axa, pa + axa
                     ign_i = self.ignore_sets[i] if i < len(self.ignore_sets) else frozenset()
 
-                    for j in range(n_b):
+                    for j in (candidates(i) if candidates else range(n_b)):
                         if j == i:
                             continue
                         imb = float(snap_im[j])
@@ -865,11 +927,11 @@ class NumpyXpbdSolver:
                             continue
                         spb = self.static[j, 1]
                         chain_b = int(round(float(spb[3])))
-                        if chain_a >= 0 and chain_a == chain_b:
+                        if chain_a < 0 or chain_b < 0 or chain_a == chain_b:
                             continue
                         lb_mask = int(self.static[j, 2, 1] + 0.5)
                         cb_mask = int(self.static[j, 2, 2] + 0.5)
-                        if (la_mask & cb_mask) == 0 or (lb_mask & ca_mask) == 0:
+                        if (la_mask & ca_mask & lb_mask & cb_mask) == 0:
                             continue
                         mb = float(self.static[j, 0, 3])
                         tb = int(self.static[j, 2, 0] + 0.5)
@@ -912,8 +974,11 @@ class NumpyXpbdSolver:
                             dp_acc[i] += imp * ima
                             dth_acc[i] += _apply_inv_i(qa, iia, np.cross(r_a, imp))
                             hit_cnt[i] += 1.0
-                            if eff_d > max_eff[i]:
-                                max_eff[i] = eff_d
+                            # Only cancel actual closing motion. Recovering an existing
+                            # overlap as velocity would launch initially stationary strands.
+                            prev_delta = self.state[i, 2, :3] - self.state[j, 2, :3]
+                            closing = float(np.dot(prev_delta - dc, n))
+                            split_sum[i] += 1.0 - min(1.0, max(0.0, closing) / eff_d)
 
                 for i in range(n_b):
                     hc = float(hit_cnt[i])
@@ -924,9 +989,8 @@ class NumpyXpbdSolver:
                     dth = dth_acc[i] * scale
                     self.state[i, 0, :3] += dp
                     self.state[i, 1] = _q_apply_ang(self.state[i, 1], dth)
-                    me = float(max_eff[i])
-                    if me > 0.0015:
-                        split_frac = min((me - 0.0015) / me, 0.85)
+                    split_frac = float(split_sum[i]) / hc
+                    if split_frac > 0.0:
                         self.state[i, 2, :3] += dp * split_frac
                         self.state[i, 3] = _q_apply_ang(self.state[i, 3], dth * split_frac)
 
@@ -1061,7 +1125,7 @@ class NumpyXpbdSolver:
 
 
 # ---------------------------------------------------------------------------
-# Blender GLSL Compute Shaders (4-texture RGBA32F Texel SoA, cross-backend)
+# Blender GLSL Compute Shaders (RGBA32F Texel SoA, optional R32UI contact grid)
 # ---------------------------------------------------------------------------
 
 _GLSL_COMMON = """
@@ -1533,7 +1597,7 @@ void main() {
         for (int ci = 0; ci < u_colliderCount; ++ci) {
             vec4 c5 = imageLoad(u_colliders, tc(ci, 5, 6));
             uint lmask = uint(max(c5.z, 0.0) + 0.5);
-            if ((cmask & lmask) == 0u) continue;
+            if ((cmask & lmask) == 0u || (s3.w >= 0.0 && c5.w == s3.w + 1.0)) continue;
 
             vec4 c0 = imageLoad(u_colliders, tc(ci, 0, 6));
             vec4 c2 = imageLoad(u_colliders, tc(ci, 2, 6));
@@ -1542,7 +1606,7 @@ void main() {
             float mb = c2.w;
 
             int tb = int(c0.w + 0.5);
-            float rbBound = (tb == 2) ? (spb.x + mb) : ((tb == 1) ? (spb.x + spb.y + mb) : (length(spb.xyz) + mb));
+            float rbBound = (tb == 2) ? (spb.x + mb) : ((tb == 1) ? (spb.x + spb.y + mb) : length(spb.xyz + mb));
             float bound = ra + hh + rbBound;
             vec3 dc = pa - pb;
             if (dot(dc, dc) >= bound * bound) continue;
@@ -1581,18 +1645,19 @@ void main() {
                     vec3 imp = bestN * dl;
                     vec3 dp = imp * invM;
                     vec3 dth = applyInvI(qa, iia, cross(rArm, imp));
+                    vec3 sv = (c2.xyz - c0.xyz) * invFdt;
+                    vec4 pp = imageLoad(u_bodyState, tc(i, 2, 6));
+                    float closing = dot(pp.xyz - pa + sv * u_dt, bestN);
+                    float splitFrac = 1.0 - clamp(closing / effDepth, 0.0, 1.0);
                     pa += dp;
                     qa = qApplyAng(qa, dth);
-                    if (effDepth > 0.0015) {
-                        float splitFrac = min((effDepth - 0.0015) / effDepth, 0.90);
-                        vec4 pp = imageLoad(u_bodyState, tc(i, 2, 6));
+                    if (splitFrac > 0.0) {
                         vec4 pr = imageLoad(u_bodyState, tc(i, 3, 6));
                         pp.xyz += dp * splitFrac;
                         pr = qApplyAng(pr, dth * splitFrac);
                         imageStore(u_bodyState, tc(i, 2, 6), pp);
                         imageStore(u_bodyState, tc(i, 3, 6), pr);
                     }
-                    vec3 sv = (c2.xyz - c0.xyz) * invFdt;
                     accN += vec4(bestN * dl, dl);
                     accSV.xyz += sv * dl;
                     accSV.w = sqrt(max(fa * c5.x, 0.0));
@@ -1610,7 +1675,40 @@ void main() {
 }
 """
 
+_GLSL_GRID_HASH = """
+// The parity bits are different in all eight cells of a query. Hash aliases
+// may add distant candidates, but cannot visit any one particle twice.
+ivec2 gridHead(ivec3 cell, uint layers) {
+    uvec3 v = uvec3(cell);
+    uint parity = (v.x & 1u) | ((v.y & 1u) << 1u) | ((v.z & 1u) << 2u);
+    uint h = (v.x * 73856093u) ^ (v.y * 19349663u) ^ (v.z * 83492791u);
+    uint salt = (layers & uint(u_gridLayers)) * 2654435769u;
+    h ^= salt ^ (salt >> 16u);
+    return tc(int(((h & ~7u) | parity) & uint(u_gridMask)), 0, 1);
+}
+ivec2 gridLink(int i) {
+    return tc(u_gridMask + 1 + i, 0, 1);
+}
+"""
+
+_GLSL_BUILD_GRID = _GLSL_COMMON + _GLSL_GRID_HASH + """
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= u_count) return;
+    vec4 p = imageLoad(u_bodyState, tc(i, 0, 6));
+    uint layers = uint(imageLoad(u_bodyStatic, tc(i, 2, 4)).z + 0.5);
+    if (p.w <= 0.0 || layers == 0u) return;
+    ivec3 cell = ivec3(floor(p.xyz * u_gridScale));
+    // Zero is the empty sentinel. One private link per body, no bucket cap.
+    uint prev = imageAtomicExchange(u_grid, gridHead(cell, layers), uint(i) + 1u);
+    imageStore(u_grid, gridLink(i), uvec4(prev, 0u, 0u, 0u));
+}
+"""
+
 _GLSL_SOLVE_BODY_CONTACTS = _GLSL_COMMON + """
+#ifdef RBS_CONTACT_GRID
+""" + _GLSL_GRID_HASH + """
+#endif
 void closestPtsSegSeg(vec3 p1, vec3 q1, vec3 p2, vec3 q2, out vec3 c1, out vec3 c2) {
     vec3 d1 = q1 - p1;
     vec3 d2 = q2 - p2;
@@ -1662,9 +1760,8 @@ void main() {
     vec4 pma = imageLoad(u_bodyState, tc(i, 0, 6));
     float ima = pma.w;
     vec4 s2a = imageLoad(u_bodyStatic, tc(i, 2, 4));
-    uint layerA = uint(max(s2a.y, 0.0) + 0.5);
     uint colA = uint(max(s2a.z, 0.0) + 0.5);
-    if (ima <= 0.0 || layerA == 0u || colA == 0u) {
+    if (ima <= 0.0 || colA == 0u) {
         imageStore(u_bodyDelta, tc(i, 0, 2), vec4(0.0));
         imageStore(u_bodyDelta, tc(i, 1, 2), vec4(0.0));
         return;
@@ -1691,28 +1788,41 @@ void main() {
     vec3 sumDp = vec3(0.0);
     vec3 sumDth = vec3(0.0);
     float hitCount = 0.0;
-    float maxEff = 0.0;
+    float splitSum = 0.0;
 
+#ifdef RBS_CONTACT_GRID
+    ivec3 origin = ivec3(floor(pa * u_gridScale - vec3(0.5)));
+    int slot = 0;
+    uint link = 0u;
+    while (slot < 8 || link != 0u) {
+        if (link == 0u) {
+            ivec3 offset = ivec3(slot & 1, (slot >> 1) & 1, slot >> 2);
+            link = imageLoad(u_grid, gridHead(origin + offset, colA)).x;
+            ++slot;
+            if (link == 0u) continue;
+        }
+        int j = int(link) - 1;
+        link = imageLoad(u_grid, gridLink(j)).x;
+#else
     for (int j = 0; j < u_count; ++j) {
+#endif
         if (j == i) continue;
+        vec4 s2b = imageLoad(u_bodyStatic, tc(j, 2, 4));
+        uint colB = uint(max(s2b.z, 0.0) + 0.5);
+        if ((colA & colB) == 0u) continue;
         vec4 pmb = imageLoad(u_bodyState, tc(j, 0, 6));
         float imb = pmb.w;
-        if (imb <= 0.0) continue;
+        vec3 dc = pa - pmb.xyz;
+        float bound = s2a.y + s2b.y;
+        if (imb <= 0.0 || dot(dc, dc) >= bound * bound) continue;
         vec4 spb = imageLoad(u_bodyStatic, tc(j, 1, 4));
         int chainB = int(round(spb.w));
-        if (chainA >= 0 && chainA == chainB) continue;
-        vec4 s2b = imageLoad(u_bodyStatic, tc(j, 2, 4));
-        uint layerB = uint(max(s2b.y, 0.0) + 0.5);
-        uint colB = uint(max(s2b.z, 0.0) + 0.5);
-        if ((layerA & colB) == 0u || (layerB & colA) == 0u) continue;
+        if (chainA < 0 || chainB < 0 || chainA == chainB) continue;
         vec4 s0b = imageLoad(u_bodyStatic, tc(j, 0, 4));
         float mb = s0b.w;
         int tb = int(s2b.x + 0.5);
         float rB = (tb == 0) ? (min(spb.x, spb.z) + mb) : (spb.x + mb);
         float hhB = (tb == 2) ? 0.0 : ((tb == 1) ? spb.y : max(spb.y + mb - rB, 0.0));
-        float bound = rA + hhA + rB + hhB;
-        vec3 dc = pa - pmb.xyz;
-        if (dot(dc, dc) >= bound * bound) continue;
 
         bool ignored = false;
         for (int k = 0; k < ignCnt; ++k) {
@@ -1748,12 +1858,14 @@ void main() {
             sumDp += imp * ima;
             sumDth += applyInvI(qa, iiA, cross(rArmA, imp));
             hitCount += 1.0;
-            maxEff = max(maxEff, effD);
+            vec3 prevDelta = imageLoad(u_bodyState, tc(i, 2, 6)).xyz - imageLoad(u_bodyState, tc(j, 2, 6)).xyz;
+            float closing = dot(prevDelta - dc, n);
+            splitSum += 1.0 - clamp(closing / max(effD, 1e-12), 0.0, 1.0);
         }
     }
 
     imageStore(u_bodyDelta, tc(i, 0, 2), vec4(sumDp, hitCount));
-    imageStore(u_bodyDelta, tc(i, 1, 2), vec4(sumDth, maxEff));
+    imageStore(u_bodyDelta, tc(i, 1, 2), vec4(sumDth, splitSum));
 }
 """
 
@@ -1765,7 +1877,7 @@ void main() {
     float hitCount = d0.w;
     if (hitCount <= 0.5) return;
     vec4 d1 = imageLoad(u_bodyDelta, tc(i, 1, 2));
-    float maxEff = d1.w;
+    float splitFrac = d1.w / hitCount;
     float scale = (hitCount <= 1.5) ? 0.90 : min(1.0, 1.15 / hitCount);
     vec3 dp = d0.xyz * scale;
     vec3 dth = d1.xyz * scale;
@@ -1777,8 +1889,7 @@ void main() {
     imageStore(u_bodyState, tc(i, 0, 6), pma);
     imageStore(u_bodyState, tc(i, 1, 6), qa);
 
-    if (maxEff > 0.0015) {
-        float splitFrac = min((maxEff - 0.0015) / maxEff, 0.85);
+    if (splitFrac > 0.0) {
         vec4 pp = imageLoad(u_bodyState, tc(i, 2, 6));
         vec4 pr = imageLoad(u_bodyState, tc(i, 3, 6));
         pp.xyz += dp * splitFrac;
@@ -2074,7 +2185,7 @@ def _compile_gpu_shaders():
             [(0, "u_bodyState", rw), (1, "u_bodyStatic", ro), (2, "u_colliders", ro), (3, "u_contactAccum", rw)],
             [
                 ("INT", "u_count"), ("INT", "u_colliderCount"), ("FLOAT", "u_alpha"), ("FLOAT", "u_frameDt"),
-                ("INT", "u_groundEnabled"), ("FLOAT", "u_groundZ"), ("INT", "u_boxManifold"),
+                ("INT", "u_groundEnabled"), ("FLOAT", "u_groundZ"), ("INT", "u_boxManifold"), ("FLOAT", "u_dt"),
             ],
             _GLSL_SOLVE_CONTACTS,
         ),
@@ -2105,10 +2216,56 @@ def _compile_gpu_shaders():
     return _GPU_SHADERS_CACHE
 
 
+def _compile_contact_grid(shaders):
+    """Keep the direct GPU scan available on backends without image atomics."""
+    if "contact_grid" in shaders:
+        return shaders["contact_grid"]
+
+    def build(insert):
+        info = gpu.types.GPUShaderCreateInfo()
+        info.local_group_size(64, 1, 1)
+        info.image(0, "RGBA32F", "FLOAT_2D", "u_bodyState", qualifiers={"READ"})
+        info.image(1, "RGBA32F", "FLOAT_2D", "u_bodyStatic", qualifiers={"READ"})
+        if not insert:
+            info.define("RBS_CONTACT_GRID")
+            info.image(2, "RGBA32F", "FLOAT_2D", "u_bodyIgnore", qualifiers={"READ"})
+            info.image(3, "RGBA32F", "FLOAT_2D", "u_bodyDelta", qualifiers={"WRITE"})
+        info.image(4, "R32UI", "UINT_2D", "u_grid", qualifiers={"READ", "WRITE"} if insert else {"READ"})
+        info.push_constant("INT", "u_count")
+        info.push_constant("INT", "u_gridMask")
+        info.push_constant("FLOAT", "u_gridScale")
+        info.push_constant("INT", "u_gridLayers")
+        info.compute_source(_GLSL_BUILD_GRID if insert else _GLSL_SOLVE_BODY_CONTACTS)
+        return gpu.shader.create_from_info(info)
+
+    try:
+        shaders["contact_grid"] = (build(True), build(False))
+    except Exception as exc:
+        print(f"[RBS] Contact grid unavailable, using direct GPU contacts: {exc}")
+        shaders["contact_grid"] = None
+    return shaders["contact_grid"]
+
+
 def _make_tex(arr_vec4, count, stride_vec4):
     padded, h = _pad_to_tex(arr_vec4, count, stride_vec4)
     buf = gpu.types.Buffer("FLOAT", padded.size, padded.ravel())
     return gpu.types.GPUTexture((TEX_W, h), format="RGBA32F", data=buf)
+
+
+def _make_body_static_tex(body_static, count):
+    # Keep the public CPU layout intact. Pack the effective layer mask in z
+    # and reuse y for the radius of the axial capsule used by body contacts.
+    # This lets the GPU discard distant pairs without fetching inertia/shape.
+    padded, h = _pad_to_tex(body_static, count, 4)
+    rows = padded.reshape((-1, 4, 4))[:count]
+    masks, bounds = _body_contact_bounds(rows)
+    rows[:, 2, 2], rows[:, 2, 1] = masks, bounds
+    buf = gpu.types.Buffer("FLOAT", padded.size, padded.ravel())
+    # Only partition the grid by layer if each active body uses a single bit.
+    # Multi-layer bodies share one grid with an exact mask test per candidate.
+    grid_layers = 0 if np.any(masks & (masks - np.uint32(1))) else 0xFFFFF
+    tex = gpu.types.GPUTexture((TEX_W, h), format="RGBA32F", data=buf)
+    return tex, _contact_grid_scale(masks, bounds), grid_layers
 
 
 def _make_tex_from_scratch(arr_vec4, count, stride_vec4, scratch):
@@ -2145,7 +2302,9 @@ class BlenderGpuXpbdSolver:
             ign_arr = np.zeros((max(nb, 1), 4), dtype=np.float32)
 
         self.tex_state = _make_tex(problem.body_state, nb, 6)
-        self.tex_static = _make_tex(problem.body_static, nb, 4)
+        self.tex_static, self.grid_scale, self.grid_layers = _make_body_static_tex(problem.body_static, nb)
+        self.tex_grid = None
+        self.grid_mask = 0
         self.tex_kin = _make_tex(problem.kin_target, nb, 4)
         self.tex_cols = _make_tex(problem.colliders, nc, 6)
         self.tex_joints = _make_tex(problem.joints, nj, 7)
@@ -2183,7 +2342,7 @@ class BlenderGpuXpbdSolver:
         return raw[: self.p.body_count * 6].copy()
 
     def update_static_and_joints(self, body_static_vec4, joints_vec4, joint_batches, dist_batch_start=None, has_body_collisions=None):
-        self.tex_static = _make_tex(body_static_vec4, self.p.body_count, 4)
+        self.tex_static, self.grid_scale, self.grid_layers = _make_body_static_tex(body_static_vec4, self.p.body_count)
         self.tex_joints = _make_tex(joints_vec4, max(self.p.joint_count, 1), 7)
         self.batches = list(joint_batches)
         if dist_batch_start is not None:
@@ -2223,7 +2382,21 @@ class BlenderGpuXpbdSolver:
         sh_rlam = self.shaders["reset_lambda"]
         sh_jnt = self.shaders["solve_joints"]
         sh_col = self.shaders["solve_contacts"]
-        sh_bcol = self.shaders["solve_body_contacts"]
+        grid = None
+        if body_collisions and self.has_body_collisions and nb >= _GPU_GRID_MIN_BODIES and self.grid_scale:
+            grid = _compile_contact_grid(self.shaders)
+            if grid and self.tex_grid is None:
+                heads = 1 << (nb * 4 - 1).bit_length()
+                self.grid_mask = heads - 1
+                try:
+                    self.tex_grid = gpu.types.GPUTexture((TEX_W, _tex_height(heads + nb, 1)), format="R32UI")
+                    self.tex_grid.clear(format="UINT", value=(0,))
+                except Exception as exc:
+                    print(f"[RBS] Contact grid allocation failed, using direct GPU contacts: {exc}")
+                    self.tex_grid = None
+                    self.grid_scale = 0.0
+                    grid = None
+        sh_bcol = grid[1] if grid else self.shaders["solve_body_contacts"]
         sh_bapp = self.shaders["apply_body_contacts"]
         sh_vel = self.shaders["velocity"]
         sh_jd = self.shaders["joint_damp"]
@@ -2262,13 +2435,34 @@ class BlenderGpuXpbdSolver:
             sh_col.uniform_int("u_colliderCount", nc)
             sh_col.uniform_float("u_alpha", alpha)
             sh_col.uniform_float("u_frameDt", max(float(frame_dt), 1e-5))
+            sh_col.uniform_float("u_dt", dt)
             sh_col.uniform_int("u_groundEnabled", 1 if ground_enabled else 0)
             sh_col.uniform_float("u_groundZ", float(ground_z))
             sh_col.uniform_int("u_boxManifold", 1 if box_manifold else 0)
             gpu.compute.dispatch(sh_col, grp_b, 1, 1)
 
         def _dispatch_body_contacts():
+            # The preceding joints and proxy contacts can move a body to a new
+            # cell. Always rebuild from this Jacobi pass's exact pose snapshot.
+            if grid:
+                self.tex_grid.clear(format="UINT", value=(0,))
+                insert = grid[0]
+                insert.bind()
+                insert.image("u_bodyState", self.tex_state)
+                insert.image("u_bodyStatic", self.tex_static)
+                insert.image("u_grid", self.tex_grid)
+                insert.uniform_int("u_count", nb)
+                insert.uniform_int("u_gridMask", self.grid_mask)
+                insert.uniform_float("u_gridScale", self.grid_scale)
+                insert.uniform_int("u_gridLayers", self.grid_layers)
+                gpu.compute.dispatch(insert, grp_b, 1, 1)
+
             sh_bcol.bind()
+            if grid:
+                sh_bcol.image("u_grid", self.tex_grid)
+                sh_bcol.uniform_int("u_gridMask", self.grid_mask)
+                sh_bcol.uniform_float("u_gridScale", self.grid_scale)
+                sh_bcol.uniform_int("u_gridLayers", self.grid_layers)
             sh_bcol.image("u_bodyState", self.tex_state)
             sh_bcol.image("u_bodyStatic", self.tex_static)
             sh_bcol.image("u_bodyIgnore", self.tex_body_ignore)
@@ -2304,8 +2498,7 @@ class BlenderGpuXpbdSolver:
                 gpu.compute.dispatch(sh_rlam, grp_j, 1, 1)
 
             for _it in range(iters):
-                _dispatch_joint_batches(chain_batches, False)
-                _dispatch_joint_batches(dist_batches, False)
+                _dispatch_joint_batches(self.batches, False)
                 _dispatch_contacts()
                 if body_collisions and self.has_body_collisions:
                     _dispatch_body_contacts()
@@ -2365,6 +2558,7 @@ class BlenderGpuXpbdSolver:
         self.tex_contact = None
         self.tex_body_ignore = None
         self.tex_body_delta = None
+        self.tex_grid = None
         self.tex_pose_out = None
         self._kin_pad = None
         self._col_pad = None
@@ -2382,6 +2576,52 @@ def create_xpbd_solver(problem: XpbdProblemData, prefer_gpu=True):
     return NumpyXpbdSolver(problem)
 
 
+def _has_chain_contacts(chain_masks, ignore_adj):
+    """Index by active layer and chain. A lone chain needs no all-pairs pass."""
+    by_layer = {}
+    for i, (chain, mask) in enumerate(chain_masks):
+        while mask:
+            bit = mask & -mask
+            mask ^= bit
+            groups = by_layer.setdefault(bit, {})
+            for other_chain, ids in groups.items():
+                if other_chain != chain and any(j not in ignore_adj[i] for j in ids):
+                    return True
+            groups.setdefault(chain, []).append(i)
+    return False
+
+
+def _pack_colliders(colliders, bones):
+    nc = len(colliders)
+    shape_map = {"BOX": SHAPE_BOX, "CAPSULE": SHAPE_CAPSULE, "SPHERE": SHAPE_SPHERE}
+    col_arr = np.zeros((max(nc, 1) * 6, 4), dtype=np.float32)
+    for i, c in enumerate(colliders):
+        pos = np.array(c.get("initialPosWorld", (0, 0, 0)), dtype=np.float32)
+        rot = _q_norm(_wxyz_to_xyzw(c.get("initialRotWorld", (1, 0, 0, 0))))
+        sh = c.get("shape", {})
+        st = shape_map.get(sh.get("type", "CAPSULE"), SHAPE_CAPSULE)
+        he = sh.get("halfExtents", (0.1, 0.1, 0.1))
+        r = max(float(sh.get("radius", 0.1)), 0.0005)
+        ch = max(float(sh.get("cylinderHeight", 0.0)), 0.0)
+        bone_idx = int(c.get("boneIndex", -1))
+        # Pre-kind exports used the RBS_COLLIDER_ prefix for generated proxies.
+        kind = c.get("kind")
+        proxy = kind == "COLLIDER" or (not kind and str(c.get("name", "")).startswith("RBS_COLLIDER_"))
+        valid = (proxy and bone_idx >= 0 and (bones is None or bone_idx < len(bones))
+                 and c.get("followMode", "BONE") in {"BONE", "STATIC_SIMULATED_BONE", "STATIC_IK"})
+        mask = int(c.get("collisionLayerMask", 0)) & 0xFFFFF if valid else 0
+        sp = (r, 0.0, 0.0, 0.0) if st == SHAPE_SPHERE else ((r, ch * 0.5, 0.0, 0.0) if st == SHAPE_CAPSULE else (float(he[0]), float(he[1]), float(he[2]), 0.0))
+        cb = i * 6
+        col_arr[cb + 0] = (pos[0], pos[1], pos[2], float(st))
+        col_arr[cb + 1] = rot
+        col_arr[cb + 2] = (pos[0], pos[1], pos[2], float(sh.get("margin", 0.0)))
+        col_arr[cb + 3] = rot
+        col_arr[cb + 4] = sp
+        # Zero means unbound. A chain segment never pushes against its own proxy.
+        col_arr[cb + 5] = (float(c.get("friction", 0.7)), float(c.get("restitution", 0.0)), mask, bone_idx + 1 if valid else 0)
+    return col_arr
+
+
 def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005, damp_scale=1.0, inertia_inflation=0.25):
     """Build ``XpbdProblemData`` directly from a ``.rbsb`` dict (exact Unity parity)."""
     bodies = payload.get("bodies", [])
@@ -2395,6 +2635,9 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
     static = np.zeros((max(nb, 1) * 4, 4), dtype=np.float32)
     kin = np.zeros((max(nb, 1) * 4, 4), dtype=np.float32)
     shape_map = {"BOX": SHAPE_BOX, "CAPSULE": SHAPE_CAPSULE, "SPHERE": SHAPE_SPHERE}
+    bones = payload.get("skeleton", {}).get("bones")
+    chains = payload.get("chains")
+    chain_masks = []
 
     for i, b in enumerate(bodies):
         is_dyn = b.get("motionType") == "DYNAMIC"
@@ -2416,7 +2659,16 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
         else:
             inv_i = compute_box_inv_inertia(mass, float(he[0]), float(he[1]), float(he[2]), inertia_inflation)
 
-        c_idx = float(int(b.get("chainIndex", -1)))
+        c_idx = int(b.get("chainIndex", -1))
+        bone_idx = int(b.get("boneIndex", -1))
+        # Preserve body indices for constraints, but never turn an anchor,
+        # vanilla rigid body or orphan into a colliding chain member.
+        valid = (is_dyn and b.get("kind", "BODY") == "BODY" and c_idx >= 0
+                 and (chains is None or c_idx < len(chains))
+                 and (bones is None or 0 <= bone_idx < len(bones)))
+        layer = int(b.get("collisionLayerMask", 0)) & 0xFFFFF if valid else 0
+        mask = layer & int(b.get("collisionCollideMask", 0))
+        chain_masks.append((c_idx, mask))
         sp = (r, 0.0, 0.0, c_idx) if st == SHAPE_SPHERE else ((r, ch * 0.5, 0.0, c_idx) if st == SHAPE_CAPSULE else (float(he[0]), float(he[1]), float(he[2]), c_idx))
         base = i * 6
         state[base + 0] = (pos[0], pos[1], pos[2], inv_m)
@@ -2431,7 +2683,7 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
         static[sb + 1] = sp
         lim = b.get("limitDistance", {})
         lmax = float(lim.get("maxDistance", 0.0)) if lim.get("enabled") else -1.0
-        static[sb + 2] = (float(st), float(int(b.get("collisionLayerMask", 0)) & 0xFFFFF), float(int(b.get("collisionCollideMask", 0)) & 0xFFFFF), lmax)
+        static[sb + 2] = (float(st), layer, mask, lmax)
         static[sb + 3] = (float(b.get("friction", 0.5)), float(b.get("restitution", 0.0)), float(b.get("followStrength", 1.0)), float(b.get("boneIndex", -1)))
 
         kin[sb + 0] = (pos[0], pos[1], pos[2], 0.0)
@@ -2439,24 +2691,7 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
         kin[sb + 2] = (pos[0], pos[1], pos[2], 0.0)
         kin[sb + 3] = rot
 
-    col_arr = np.zeros((max(nc, 1) * 6, 4), dtype=np.float32)
-    for i, c in enumerate(colliders):
-        pos = np.array(c.get("initialPosWorld", (0, 0, 0)), dtype=np.float32)
-        rot = _q_norm(_wxyz_to_xyzw(c.get("initialRotWorld", (1, 0, 0, 0))))
-        sh = c.get("shape", {})
-        st = shape_map.get(sh.get("type", "CAPSULE"), SHAPE_CAPSULE)
-        he = sh.get("halfExtents", (0.1, 0.1, 0.1))
-        r = max(float(sh.get("radius", 0.1)), 0.0005)
-        ch = max(float(sh.get("cylinderHeight", 0.0)), 0.0)
-        c_idx = float(int(b.get("chainIndex", -1)))
-        sp = (r, 0.0, 0.0, c_idx) if st == SHAPE_SPHERE else ((r, ch * 0.5, 0.0, c_idx) if st == SHAPE_CAPSULE else (float(he[0]), float(he[1]), float(he[2]), c_idx))
-        cb = i * 6
-        col_arr[cb + 0] = (pos[0], pos[1], pos[2], float(st))
-        col_arr[cb + 1] = rot
-        col_arr[cb + 2] = (pos[0], pos[1], pos[2], float(sh.get("margin", 0.0)))
-        col_arr[cb + 3] = rot
-        col_arr[cb + 4] = sp
-        col_arr[cb + 5] = (float(c.get("friction", 0.7)), float(c.get("restitution", 0.0)), float(int(c.get("collisionLayerMask", 0)) & 0xFFFFF), 0.0)
+    col_arr = _pack_colliders(colliders, bones)
 
     edges = []
     valid_joints = []
@@ -2564,9 +2799,28 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
 
     # Pack symmetric ignore adjacency CSR table (ignorePairs + distanceLimits).
     ignore_adj = [set() for _ in range(nb)]
-    for pair in payload.get("ignorePairs", ()):
-        if isinstance(pair, (list, tuple)) and len(pair) >= 2:
-            ia, ib = int(pair[0]), int(pair[1])
+    by_bone = {}
+    for i, body in enumerate(bodies):
+        bone_idx = int(body.get("boneIndex", -1))
+        if bone_idx >= 0 and chain_masks[i][1]:
+            siblings = by_bone.setdefault(bone_idx, [])
+            for j in siblings:
+                ignore_adj[i].add(j)
+                ignore_adj[j].add(i)
+            siblings.append(i)
+    for j in valid_joints:
+        if j.get("disableCollision"):
+            ia, ib = int(j["bodyAId"]), int(j["bodyBId"])
+            ignore_adj[ia].add(ib)
+            ignore_adj[ib].add(ia)
+    for key in ("collisionIgnorePairs", "ignorePairs"):
+        for pair in payload.get(key, ()):
+            if isinstance(pair, dict):
+                ia, ib = int(pair.get("a", -1)), int(pair.get("b", -1))
+            elif isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                ia, ib = int(pair[0]), int(pair[1])
+            else:
+                continue
             if 0 <= ia < nb and 0 <= ib < nb and ia != ib:
                 ignore_adj[ia].add(ib)
                 ignore_adj[ib].add(ia)
@@ -2587,30 +2841,7 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
             body_ignore[cur_off, 0] = float(bid)
             cur_off += 1
 
-    has_body_collisions = False
-    dyn_ids = [i for i in range(nb) if float(state[i * 6, 3]) > 0.0]
-    for a_idx in range(len(dyn_ids)):
-        ia = dyn_ids[a_idx]
-        ca_chain = int(round(float(static[ia * 4 + 1, 3])))
-        la_mask = int(static[ia * 4 + 2, 1] + 0.5)
-        ca_mask = int(static[ia * 4 + 2, 2] + 0.5)
-        if la_mask == 0 or ca_mask == 0:
-            continue
-        ign_a = ignore_adj[ia]
-        for b_idx in range(a_idx + 1, len(dyn_ids)):
-            ib = dyn_ids[b_idx]
-            if ib in ign_a:
-                continue
-            cb_chain = int(round(float(static[ib * 4 + 1, 3])))
-            if ca_chain >= 0 and ca_chain == cb_chain:
-                continue
-            lb_mask = int(static[ib * 4 + 2, 1] + 0.5)
-            cb_mask = int(static[ib * 4 + 2, 2] + 0.5)
-            if (la_mask & cb_mask) != 0 and (lb_mask & ca_mask) != 0:
-                has_body_collisions = True
-                break
-        if has_body_collisions:
-            break
+    has_body_collisions = _has_chain_contacts(chain_masks, ignore_adj)
 
     grav = tuple(float(v) for v in payload.get("worldSettings", {}).get("gravity", (0.0, 0.0, -9.81)))
     return XpbdProblemData(
@@ -2631,8 +2862,23 @@ def build_problem_from_rbsb(payload, lin_stiff_scale=1.0, ang_stiff_scale=0.005,
 
 
 if bpy is not None:
-    from .core import DAMPED_FOLLOW_PREFIX, PREFIX, _set_body_proxy_visibility, _ui_text
+    from . import gpu_cache, segments
+    from .bake import has_bake, _resume_bullet_world
+    from .chain import _ResetChainPose, _reset_pose_matrices
+    from .core import (
+        DAMPED_FOLLOW_PREFIX, PREFIX, _restore_bake_time, _sync_bullet_drape, _apply_bake_frame_range,
+        _set_body_proxy_visibility, _sync_bake_frame_range_from_cache, _ui_text,
+    )
+    from .frames import _proxy_driven_constraints
+    from bpy.app.handlers import persistent
     from .unity_bridge import collect_armature_rbsb, resolve_target_armature
+
+    def _collect_xpbd_payload(context, armature):
+        # Native rigid-body export is a Unity option, never a source of XPBD contacts.
+        payload, _ = collect_armature_rbsb(
+            context, armature, include_vanilla=False, pose_source="INITIAL", validate=False, xpbd_bind=True,
+        )
+        return payload
 
     def _is_xpbd_driver_constraint(con):
         return con.name.startswith(
@@ -2651,20 +2897,20 @@ if bpy is not None:
                 if area.type == "VIEW_3D":
                     area.tag_redraw()
 
-    def _get_action_fcurves(action, owner_obj):
-        """Compatible across Blender 4.2 legacy ``action.fcurves`` and Blender 5.x layered Actions."""
-        if hasattr(action, "fcurves"):
-            return action.fcurves
-        slot = None
-        if owner_obj.animation_data is not None and owner_obj.animation_data.action_slot is not None:
-            slot = owner_obj.animation_data.action_slot
-        if slot is None and hasattr(action, "slots"):
-            if len(action.slots) > 0:
-                slot = action.slots[0]
-            else:
-                slot = action.slots.new(id_type="OBJECT", name=owner_obj.name)
-            if owner_obj.animation_data is not None:
-                owner_obj.animation_data.action_slot = slot
+    def _get_action_fcurves(action, owner_obj, ensure=True):
+        """Read or create the Blender 5.2 channelbag bound to this object."""
+        animation = owner_obj.animation_data
+        slot = animation.action_slot if animation and animation.action == action else None
+        if not ensure:
+            if slot is None or not action.layers or not action.layers[0].strips:
+                return None
+            cbag = action.layers[0].strips[0].channelbag(slot)
+            return cbag.fcurves if cbag is not None else None
+        if slot is None:
+            # An unbound shared Action can already contain other objects' keys.
+            slot = action.slots.new(id_type="OBJECT", name=owner_obj.name)
+            if animation is not None and animation.action == action:
+                animation.action_slot = slot
         layer = action.layers[0] if len(action.layers) > 0 else action.layers.new(name="Layer")
         strip = layer.strips[0] if len(layer.strips) > 0 else layer.strips.new(type="KEYFRAME")
         cbag = strip.channelbag(slot, ensure=True)
@@ -2677,7 +2923,7 @@ if bpy is not None:
         if action is None:
             return names
         try:
-            fcurves = _get_action_fcurves(action, armature)
+            fcurves = _get_action_fcurves(action, armature, ensure=False) or ()
         except Exception:
             return names
         prefix = 'pose.bones["'
@@ -2706,7 +2952,7 @@ if bpy is not None:
         if action is None:
             return names
         try:
-            fcurves = _get_action_fcurves(action, armature)
+            fcurves = _get_action_fcurves(action, armature, ensure=False) or ()
         except Exception:
             return names
         prefix = 'pose.bones["'
@@ -2722,6 +2968,9 @@ if bpy is not None:
 
     def _mute_static_driven_fcurves(armature, driven_names, already_muted=None):
         """Temporarily mute constant/zero-motion F-Curves on driven physics bones."""
+        if segments.written_ranges(bpy.context.scene, armature):
+            # Even a constant curve may be a completed shot. Never mute its playback.
+            return _collect_animated_keyed_bone_names(armature), []
         animated = set()
         muted_records = []
         ad = getattr(armature, "animation_data", None)
@@ -2729,7 +2978,7 @@ if bpy is not None:
         if action is None or not driven_names:
             return animated, muted_records
         try:
-            fcurves = _get_action_fcurves(action, armature)
+            fcurves = _get_action_fcurves(action, armature, ensure=False) or ()
         except Exception:
             return animated, muted_records
         tracked = set(already_muted) if already_muted else set()
@@ -2764,7 +3013,9 @@ if bpy is not None:
         if action is None:
             return
         try:
-            fcurves = _get_action_fcurves(action, armature)
+            fcurves = _get_action_fcurves(action, armature, ensure=False)
+            if fcurves is None:
+                return
         except Exception:
             return
         for dp, idx, orig_mute in muted_records:
@@ -2818,16 +3069,23 @@ if bpy is not None:
                     anchor_bones.add(bname)
 
         col_entries = []
+        snap_col_entries = []
         for i, c in enumerate(cols):
-            if c.get("followMode") == "WORLD_STATIC":
+            mode = c.get("followMode", "BONE")
+            if mode not in {"BONE", "STATIC_SIMULATED_BONE", "STATIC_IK"}:
                 continue
             bi = int(c.get("boneIndex", -1))
             if 0 <= bi < len(bones):
                 bname = bones[bi]["name"]
                 lp = Vector(c.get("boneLocalOffsetPos", (0.0, 0.0, 0.0)))
                 lr = Quaternion(c.get("boneLocalOffsetRot", (1.0, 0.0, 0.0, 0.0))).normalized()
-                col_entries.append((i, bname, lp, lr))
-                anchor_bones.add(bname)
+                entry = (i, bname, lp, lr)
+                # Detached proxies start with the model but must not feed the
+                # simulated pose back into collision sampling on later frames.
+                snap_col_entries.append(entry)
+                if mode == "BONE":
+                    col_entries.append(entry)
+                    anchor_bones.add(bname)
 
         driver_entries = []
         damped_anchor_bones = set()
@@ -2909,6 +3167,7 @@ if bpy is not None:
             "kin_entries": kin_entries,
             "all_body_entries": all_body_entries,
             "col_entries": col_entries,
+            "snap_col_entries": snap_col_entries,
             "driver_entries": driver_entries,
             "damped_anchor_bones": damped_anchor_bones,
             "damped_track_bones": damped_track_bones,
@@ -2993,7 +3252,7 @@ if bpy is not None:
                     ))
             col_iter = []
             for i, c in enumerate(cols):
-                if c.get("followMode") == "WORLD_STATIC":
+                if c.get("followMode", "BONE") != "BONE":
                     continue
                 bi = int(c.get("boneIndex", -1))
                 if 0 <= bi < len(bones):
@@ -3026,7 +3285,7 @@ if bpy is not None:
 
         return kin.reshape((-1, 4)), c_arr.reshape((-1, 4))
 
-    def _build_snapped_state_from_eval(arm_eval, problem, cache):
+    def _build_snapped_state_from_eval(arm_eval, problem, cache, reset_matrices=None):
         """Align ALL dynamic/kinematic bodies & moving colliders to ``arm_eval`` with zero velocity."""
         nb = problem.body_count
         nc = problem.collider_count
@@ -3037,7 +3296,7 @@ if bpy is not None:
         state[:, 5, :3] = 0.0
 
         for i, bname, lp, lr, _is_dyn in cache["all_body_entries"]:
-            bmat, brot = _read_bone_world_pose(arm_eval, bname)
+            bmat, brot = _read_bone_world_pose(arm_eval, bname, reset_matrices)
             if bmat is None:
                 continue
             wp = bmat @ lp
@@ -3053,8 +3312,13 @@ if bpy is not None:
             kin[i, 2, :3] = pos_t
             kin[i, 3] = rot_t
 
-        for i, bname, lp, lr in cache["col_entries"]:
-            bmat, brot = _read_bone_world_pose(arm_eval, bname)
+        _snap_colliders(arm_eval, cols, cache["snap_col_entries"], reset_matrices)
+
+        return state.reshape((-1, 4)), kin.reshape((-1, 4)), cols.reshape((-1, 4))
+
+    def _snap_colliders(arm_eval, cols, entries, undriven_mats=None):
+        for i, bname, lp, lr in entries:
+            bmat, brot = _read_bone_world_pose(arm_eval, bname, undriven_mats)
             if bmat is None:
                 continue
             wp = bmat @ lp
@@ -3066,7 +3330,6 @@ if bpy is not None:
             cols[i, 2, :3] = pos_t
             cols[i, 3] = rot_t
 
-        return state.reshape((-1, 4)), kin.reshape((-1, 4)), cols.reshape((-1, 4))
 
     def _capture_fk_snapshot(arm_eval, cache):
         """Capture lightweight armature-space parent transforms for deferred single-pass FK."""
@@ -3296,15 +3559,22 @@ if bpy is not None:
         suffix = " · 单遍" if single_pass else ""
         return f"XPBD {total_ms:.2f}ms (解算 {solve_ms:.2f} | 回读 {read_ms:.2f} | 写骨 {bone_ms:.2f}{suffix})"
 
-    def bake_gpu_xpbd_to_frames(context, armature, frame_start, frame_end, preroll=0, step=1, prefer_gpu=True):
-        """Fast batch XPBD bake directly writing PoseBone F-Curves via ``foreach_set``."""
-        t0 = time.perf_counter()
+    def gpu_bake_cache_info(context):
+        """XPBD result for this rig, independent of the selected solver."""
+        info = gpu_cache.cache_info(context.scene)
+        if info is not None and info["armature"] == resolve_target_armature(context):
+            return info
+        return None
+
+    def _solve_gpu_bake(context, armature, frame_start, frame_end, preroll, prefer_gpu, *, probe=False):
+        """Solve each frame once. The write stride belongs exclusively to frames.py."""
+        started = time.perf_counter()
         scene = context.scene
         settings = scene.rbs_settings
-        payload, _issues = collect_armature_rbsb(context, armature, include_vanilla=True, pose_source="INITIAL")
-        if not payload["bodies"]:
-            raise RuntimeError("No rigid bodies found on armature for GPU bake.")
-
+        payload = _collect_xpbd_payload(context, armature)
+        cache = _build_rig_cache(armature, payload)
+        if not payload["bodies"] or not cache["driver_entries"]:
+            raise ValueError(_ui_text(context, "当前骨架没有可烘焙的刚体链", "No rigid-body chain to bake on this armature"))
         problem = build_problem_from_rbsb(
             payload,
             lin_stiff_scale=float(settings.gpu_lin_stiff_scale),
@@ -3312,125 +3582,191 @@ if bpy is not None:
             damp_scale=float(settings.gpu_damping_scale),
             inertia_inflation=float(settings.gpu_inertia_inflation),
         )
-        solver = create_xpbd_solver(problem, prefer_gpu=prefer_gpu)
-        cache = _build_rig_cache(armature, payload)
         fps = float(scene.render.fps) / max(float(scene.render.fps_base), 1e-6)
         frame_dt = 1.0 / max(fps, 1.0)
-        preset_cfg = GPU_QUALITY_PRESETS.get(str(settings.gpu_quality_preset), GPU_QUALITY_PRESETS["BALANCED"])
-        substeps = int(settings.gpu_substeps) if str(settings.gpu_quality_preset) == "CUSTOM" else preset_cfg["substeps"]
-        c_iters = int(settings.gpu_constraint_iters) if str(settings.gpu_quality_preset) == "CUSTOM" else preset_cfg["constraint_iters"]
-        j_damp = bool(settings.gpu_joint_damping) if str(settings.gpu_quality_preset) == "CUSTOM" else preset_cfg["joint_damping"]
-        gyro = preset_cfg["gyroscopic"]
-        manifold = preset_cfg["box_manifold"]
-
-        orig_frame = scene.frame_current
-        saved_rbw = _pause_bullet_world(scene)
-        prev_preview_flag = bool(settings.gpu_preview_active)
-        settings.gpu_preview_active = True
+        preset = str(settings.gpu_quality_preset)
+        options = GPU_QUALITY_PRESETS.get(preset, GPU_QUALITY_PRESETS["BALANCED"]).copy()
+        if preset == "CUSTOM":
+            options.update(substeps=settings.gpu_substeps, constraint_iters=settings.gpu_constraint_iters,
+                           joint_damping=settings.gpu_joint_damping)
+        options["body_collisions"] = settings.gpu_body_collisions
+        frame_count = frame_end - frame_start + 1
+        segment_starts = set(_segment_starts(scene))
+        samples = {}
+        prev_local_q, base_local_q = {}, {}
         muted = []
-        for pb in armature.pose.bones:
-            for con in pb.constraints:
-                if _is_xpbd_driver_constraint(con):
-                    muted.append((con, con.mute))
-                    con.mute = True
-
-        baked_ok = False
+        solver = create_xpbd_solver(problem, prefer_gpu=prefer_gpu)
         try:
-            scene.frame_set(int(frame_start))
-            dg0 = context.evaluated_depsgraph_get()
-            arm_eval0 = armature.evaluated_get(dg0)
-            snapped_state, kin, cols = _build_snapped_state_from_eval(arm_eval0, problem, cache)
-            solver.reset_state(snapped_state)
-            solver.update_kinematics(kin, cols)
+            if prefer_gpu and (probe or not bpy.app.background) and solver.backend_name != "XPBD_GPU":
+                raise RuntimeError(_ui_text(context, "无法使用 GPU 计算，请检查显卡支持", "GPU compute is unavailable"))
+            for name in cache["driven_names"]:
+                for con in _proxy_driven_constraints(armature.pose.bones[name]):
+                    if not con.mute:
+                        muted.append(con)
+                        con.mute = True
 
-            body_col = bool(getattr(settings, "gpu_body_collisions", True))
-            for _ in range(max(int(preroll), 0)):
-                solver.step(frame_dt, substeps=substeps, constraint_iters=c_iters, joint_damping=j_damp, gyroscopic=gyro, box_manifold=manifold, body_collisions=body_col)
-
-            sampled_frames = []
-            bone_curves = {}
-            prev_local_q = {}
-            base_local_q = {}
-            last_written_q = {}
-            step = max(int(step), 1)
-            for f in range(int(frame_start), int(frame_end) + 1):
-                scene.frame_set(f)
-                dg = context.evaluated_depsgraph_get()
-                arm_eval = armature.evaluated_get(dg)
-                undriven = _compute_undriven_anchor_mats(armature, arm_eval, cache, base_local_q, last_written_q)
-                kin, cols = _sample_kinematics_from_eval(arm_eval, payload, kin, cols, cache=cache, undriven_mats=undriven)
+            for i, frame in enumerate(range(frame_start, frame_end + 1)):
+                scene.frame_set(frame)
+                arm_eval = armature.evaluated_get(context.evaluated_depsgraph_get())
+                if i == 0 or frame in segment_starts:
+                    state, kin, cols = _build_snapped_state_from_eval(arm_eval, problem, cache)
+                    solver.reset_state(state)
+                    solver.update_kinematics(kin, cols)
+                    prev_local_q.clear()
+                    base_local_q.clear()
+                    for _ in range(preroll):
+                        solver.step(frame_dt, **options)
+                # No simulated bone is fed back into the source animation.
+                undriven = _compute_undriven_anchor_mats(armature, arm_eval, cache, base_local_q, {})
+                kin, cols = _sample_kinematics_from_eval(
+                    arm_eval, payload, kin, cols, cache=cache, undriven_mats=undriven,
+                )
                 solver.update_kinematics(kin, cols)
-                solver.step(frame_dt, substeps=substeps, constraint_iters=c_iters, joint_damping=j_damp, gyroscopic=gyro, box_manifold=manifold, body_collisions=body_col)
-                if (f - int(frame_start)) % step == 0 or f == int(frame_end):
-                    pos, rot = solver.read_poses()
-                    b_poses = _compute_driver_bone_poses(
-                        armature, arm_eval, pos, rot, cache,
-                        prev_local_q=prev_local_q,
-                        base_local_q=base_local_q,
-                    )
-                    sampled_frames.append(float(f))
-                    for bname, (q, wloc) in b_poses.items():
-                        pb = armature.pose.bones[bname]
-                        pb.rotation_mode = "QUATERNION"
-                        pb.rotation_quaternion = q
-                        last_written_q[bname] = q.copy()
-                        if wloc is not None:
-                            pb.location = wloc
-                        bone_curves.setdefault(bname, []).append((q.w, q.x, q.y, q.z))
-
-            if armature.animation_data is None:
-                armature.animation_data_create()
-            action = armature.animation_data.action
-            if action is None:
-                action = bpy.data.actions.new(name=f"{armature.name}_RbsGpuBake")
-                armature.animation_data.action = action
-            fcurves = _get_action_fcurves(action, armature)
-
-            n_keys = len(sampled_frames)
-            frames_np = np.asarray(sampled_frames, dtype=np.float32)
-            for bname, q_list in bone_curves.items():
-                data_path = f'pose.bones["{bname}"].rotation_quaternion'
-                vals = np.asarray(q_list, dtype=np.float32)
-                for ch in range(4):
-                    fc = fcurves.find(data_path, index=ch)
-                    if fc is None:
-                        fc = fcurves.new(data_path=data_path, index=ch)
-                    else:
-                        fc.keyframe_points.clear()
-                    fc.keyframe_points.add(n_keys)
-                    co = np.empty(n_keys * 2, dtype=np.float32)
-                    co[0::2] = frames_np
-                    co[1::2] = vals[:, ch]
-                    fc.keyframe_points.foreach_set("co", co)
-                    fc.update()
-
-            elapsed = time.perf_counter() - t0
-            baked_ok = len(bone_curves) > 0
-            if baked_ok:
-                armature["rbs_physics_muted"] = True
-            return {
-                "backend": solver.backend_name,
-                "frames": n_keys,
-                "bones": len(bone_curves),
-                "elapsed_sec": elapsed,
-            }
+                solver.step(frame_dt, **options)
+                pos, rot = solver.read_poses()
+                poses = _compute_driver_bone_poses(
+                    armature, arm_eval, pos, rot, cache, prev_local_q=prev_local_q, base_local_q=base_local_q,
+                )
+                if i and poses.keys() != samples.keys():
+                    raise RuntimeError("GPU 烘焙期间骨骼发生变化，请重新烘焙")
+                for name, (q, loc) in poses.items():
+                    if i == 0:
+                        samples[name] = np.empty((frame_count, 4 if loc is None else 7), dtype="<f4")
+                    samples[name][i, :4] = q
+                    if loc is not None:
+                        samples[name][i, 4:] = loc
+                if probe and i == 0:
+                    first_frame_done = time.perf_counter()
+                if not probe and not bpy.app.background:
+                    context.window_manager.progress_update(i + 1)
+            if probe:
+                elapsed = time.perf_counter() - started
+                first = first_frame_done - started
+                per_frame = (elapsed - first) / (frame_count - 1) if frame_count > 1 else elapsed
+                return max(first - per_frame, 0.0), per_frame
+            return gpu_cache.GpuBake(frame_start, frame_end, solver.backend_name, samples)
         finally:
+            for con in muted:
+                con.mute = False
             solver.dispose()
-            settings.gpu_preview_active = prev_preview_flag
+
+    def probe_gpu_bake_cost(context, armature, frame_start, frame_end, preroll):
+        """Time an isolated sample with the GPU solver and keep the live solver intact."""
+        global _ACTIVE_SESSION
+        scene = context.scene
+        settings = scene.rbs_settings
+        if has_bake(scene):
+            raise ValueError(_ui_text(context, "请先删除已有烘焙", "Delete the existing bake first"))
+        if frame_end < frame_start:
+            raise ValueError("结束帧不能早于起始帧")
+        error = segments.append_error(scene, armature, (frame_start, frame_end))
+        if error or armature.get("rbs_physics_muted"):
+            raise ValueError(error or "请先恢复物理驱动")
+        parked = (scene.frame_current, scene.frame_subframe)
+        preview_active = settings.gpu_preview_active
+        session = _ACTIVE_SESSION
+        saved_rbw = _pause_bullet_world(scene)
+        channels, mutes = [], []
+        _ACTIVE_SESSION = None
+        try:
+            settings.gpu_preview_active = True
+            if session is not None and session.scene_name == scene.name:
+                live_arm = bpy.data.objects.get(session.armature_name)
+                if live_arm is not None:
+                    for name, original in session.orig_poses.items():
+                        bone = live_arm.pose.bones.get(name)
+                        if bone is not None:
+                            channels.append((bone, bone.rotation_mode, bone.rotation_quaternion.copy(),
+                                             bone.rotation_euler.copy(), bone.location.copy()))
+                            bone.rotation_mode, bone.rotation_quaternion, bone.rotation_euler, bone.location = original
+                    for name, constraint_name, original in session.muted:
+                        bone = live_arm.pose.bones.get(name)
+                        constraint = bone.constraints.get(constraint_name) if bone is not None else None
+                        if constraint is not None:
+                            mutes.append((constraint, constraint.mute))
+                            constraint.mute = original
+                    animation = live_arm.animation_data
+                    if animation is not None and animation.action is not None and session.muted_fcurves:
+                        curves = _get_action_fcurves(animation.action, live_arm, ensure=False)
+                        if curves is not None:
+                            for path, index, original in session.muted_fcurves:
+                                curve = curves.find(path, index=index)
+                                if curve is not None:
+                                    mutes.append((curve, curve.mute))
+                                    curve.mute = original
+            with segments.simulation_inputs(scene, armature, frame_start):
+                return _solve_gpu_bake(context, armature, frame_start, frame_end, preroll, True, probe=True)
+        finally:
+            try:
+                _restore_bake_time(scene, *parked)
+            finally:
+                for item, mute in mutes:
+                    item.mute = mute
+                for bone, mode, quaternion, euler, location in channels:
+                    bone.rotation_mode = mode
+                    bone.rotation_quaternion = quaternion
+                    bone.rotation_euler = euler
+                    bone.location = location
+                _ACTIVE_SESSION = session
+                settings.gpu_preview_active = preview_active
+                _restore_bullet_world(saved_rbw)
+
+    def bake_gpu_xpbd_cache(context, armature, frame_start, frame_end, preroll=0, prefer_gpu=True):
+        """Bake to a reusable pose cache without creating or changing animation."""
+        scene = context.scene
+        settings = scene.rbs_settings
+        if has_bake(scene):
+            raise ValueError(_ui_text(context, "请先删除已有烘焙", "Delete the existing bake first"))
+        if frame_end < frame_start:
+            raise ValueError(_ui_text(context, "结束帧不能早于起始帧", "End frame must not precede start"))
+        error = segments.append_error(scene, armature, (frame_start, frame_end))
+        if error or armature.get("rbs_physics_muted"):
+            raise ValueError(error or _ui_text(context, "请先恢复物理驱动", "Restore physics first"))
+        parked = (scene.frame_current, scene.frame_subframe)
+        was_live = _ACTIVE_SESSION is not None
+        if was_live:
+            stop_gpu_preview()
+        saved_rbw = _pause_bullet_world(scene)
+        settings.gpu_preview_active = True
+        try:
+            if not bpy.app.background:
+                context.window_manager.progress_begin(0, frame_end - frame_start + 1)
+            with segments.simulation_inputs(scene, armature, frame_start):
+                bake = _solve_gpu_bake(context, armature, frame_start, frame_end, preroll, prefer_gpu)
+            gpu_cache.store_bake(scene, armature, bake)
+            settings.gpu_active_backend = bake.backend
+            return bake
+        finally:
+            if not bpy.app.background:
+                context.window_manager.progress_end()
+            _restore_bake_time(scene, *parked)
+            settings.gpu_preview_active = False
             _restore_bullet_world(saved_rbw)
-            scene.frame_set(orig_frame)
-            if not baked_ok:
-                for con, orig_m in muted:
-                    con.mute = orig_m
+            gpu_cache.resume(scene)
+            if was_live and not gpu_cache.is_playing(scene):
+                on_solver_backend_updated(settings, context)
+            _tag_all_view3d_redraw()
+
+
+    def _segment_starts(scene):
+        """Segmented bakes can move the entire rig between consecutive shots."""
+        return tuple(start for start, _end in segments.shot_ranges(scene))
 
     class _LiveGpuSession:
-        def __init__(self, context, armature, prefer_gpu=True):
+        def __init__(self, context, armature, prefer_gpu=True, *, live_names=None):
+            self.live_names = frozenset(live_names) if live_names is not None else None
+            self.live_window = segments.requested(context.scene.rbs_settings) if live_names is not None else None
             self.armature_name = armature.name
             self.scene_name = context.scene.name
+            self.segment_starts = _segment_starts(context.scene)
+            self.written_windows = segments.written_ranges(context.scene, armature)
+            self.outside_segment = False
             self.prefer_gpu = bool(prefer_gpu)
             scene = context.scene
             settings = scene.rbs_settings
-            self.payload, _ = collect_armature_rbsb(context, armature, include_vanilla=True, pose_source="INITIAL")
+            self.payload = _collect_xpbd_payload(context, armature)
+            self._scene_uid = scene.session_uid
+            self._armature_uid = armature.session_uid
             if not self.payload["bodies"]:
                 raise RuntimeError("No rigid bodies found on armature.")
             self.problem = build_problem_from_rbsb(
@@ -3442,14 +3778,14 @@ if bpy is not None:
             )
             self.solver = create_xpbd_solver(self.problem, prefer_gpu=self.prefer_gpu)
             self.cache = _build_rig_cache(armature, self.payload)
-            animated_driven, self.muted_fcurves = _mute_static_driven_fcurves(
-                armature, self.cache["driven_names"]
-            )
+            animated_driven, self.muted_fcurves = self._preview_curves(armature)
             self.keyed_bones = _collect_animated_keyed_bone_names(armature)
 
             # Save original pre-preview PoseBone transforms so stop/reset/mode-switch restores cleanly
             self.orig_poses = {}
             for entry in self.cache["driver_entries"]:
+                if self.live_names is not None and entry["bname"] not in self.live_names:
+                    continue
                 pb = armature.pose.bones.get(entry["bname"])
                 if pb is not None:
                     self.orig_poses[entry["bname"]] = (
@@ -3467,6 +3803,8 @@ if bpy is not None:
                 self._proxies_auto_hidden = True
             self.muted = []
             for pb in armature.pose.bones:
+                if self.live_names is not None and pb.name not in self.live_names:
+                    continue
                 for con in pb.constraints:
                     if _is_xpbd_driver_constraint(con):
                         self.muted.append((pb.name, con.name, bool(con.mute)))
@@ -3511,7 +3849,13 @@ if bpy is not None:
             self._overlay_uses_gpu = isinstance(self.solver, BlenderGpuXpbdSolver) and (_compile_overlay_shader() is not None)
 
             # Snap ALL bodies & colliders directly to the CURRENT frame's armature pose (zero teleport!)
-            self.snap_to_current_pose(armature, scene, restore_driven=False)
+            self.snap_to_current_pose(armature, scene)
+
+        def _preview_curves(self, arm, already_muted=None):
+            if self.live_names is not None:
+                # A constant curve can still be scale, custom data or another shot.
+                return _collect_animated_keyed_bone_names(arm), []
+            return _mute_static_driven_fcurves(arm, self.cache["driven_names"], already_muted)
 
         def restore_driven_bones(self, arm, unkeyed_only=False):
             if arm is None or arm.pose is None:
@@ -3530,19 +3874,21 @@ if bpy is not None:
             self.last_written_q.clear()
             arm.update_tag(refresh={"DATA"})
 
-        def snap_to_current_pose(self, arm, scene, restore_driven=True, depsgraph=None):
+        def snap_to_current_pose(self, arm, scene, depsgraph=None):
+            """Use the pose already supplied by the timeline or the manual reset."""
             if arm is None:
                 return
-            if restore_driven:
-                self.restore_driven_bones(arm, unkeyed_only=True)
-            if depsgraph is not None and not restore_driven:
+            self._pending_async_pose = False
+            self._pending_fk_snapshot = None
+            if depsgraph is not None:
                 arm_eval = arm.evaluated_get(depsgraph)
             else:
                 if getattr(bpy, "context", None) and getattr(bpy.context, "view_layer", None):
                     bpy.context.view_layer.update()
                 dg = bpy.context.evaluated_depsgraph_get()
                 arm_eval = arm.evaluated_get(dg)
-            state, kin, cols = _build_snapped_state_from_eval(arm_eval, self.problem, self.cache)
+            reset = _reset_pose_matrices(scene, arm, arm_eval) if depsgraph is not None else None
+            state, kin, cols = _build_snapped_state_from_eval(arm_eval, self.problem, self.cache, reset)
             self.kin = kin
             self.cols = cols
             self.solver.reset_state(state)
@@ -3553,8 +3899,6 @@ if bpy is not None:
             self.prev_local_q.clear()
             self.base_local_q.clear()
             self.last_written_q.clear()
-            self._pending_async_pose = False
-            self._pending_fk_snapshot = None
             self.last_frame = int(scene.frame_current)
 
         def _record_perf(self, settings, solve_ms, read_ms, bone_ms, total_ms, overlay_zero_readback=False, single_pass=False):
@@ -3602,6 +3946,8 @@ if bpy is not None:
             orig_pbs = arm.pose.bones
             lw = self.last_written_q
             for bname, (q, wloc) in b_poses.items():
+                if self.live_names is not None and bname not in self.live_names:
+                    continue
                 pb = orig_pbs.get(bname)
                 if pb is None:
                     continue
@@ -3670,10 +4016,63 @@ if bpy is not None:
                 has_body_collisions=rebuilt.has_body_collisions,
             )
 
+        def refresh_colliders(self, context, arm, updated_names):
+            """Keep both samples of untouched colliders when indices shift."""
+            collected = _collect_xpbd_payload(context, arm)
+            bones = self.payload["skeleton"]["bones"]
+            bone_indices = {bone["name"]: i for i, bone in enumerate(bones)}
+            fresh_bones = collected["skeleton"]["bones"]
+            colliders = collected["colliders"]
+            for col in colliders:
+                bi = col["boneIndex"]
+                col["boneIndex"] = bone_indices.get(fresh_bones[bi]["name"], -1) if bi >= 0 else -1
+
+            payload = dict(self.payload, colliders=colliders)
+            cache = _build_rig_cache(arm, payload)
+            packed = _pack_colliders(colliders, bones)
+            live = packed.copy().reshape((-1, 6, 4))
+            old_live = self.cols.reshape((-1, 6, 4))
+            old_indices = {col["name"]: i for i, col in enumerate(self.payload["colliders"])}
+            retained = set()
+            for i, col in enumerate(colliders):
+                name = col["name"]
+                if name in updated_names or name not in old_indices:
+                    continue
+                old_i = old_indices[name]
+                live[i] = old_live[old_i]
+                retained.add(i)
+
+            entries = [entry for entry in cache["snap_col_entries"] if entry[0] not in retained]
+            if entries:
+                arm_eval = arm.evaluated_get(context.evaluated_depsgraph_get())
+                undriven = _compute_undriven_anchor_mats(
+                    arm, arm_eval, cache, self.base_local_q, self.last_written_q
+                )
+                _snap_colliders(arm_eval, live, entries, undriven)
+
+            cols = live.reshape((-1, 4))
+            count = len(colliders)
+            solver = self.solver
+            if isinstance(solver, BlenderGpuXpbdSolver):
+                pad, _ = _pad_to_tex(cols, max(count, 1), 6)
+                tex = _make_tex_from_scratch(cols, max(count, 1), 6, pad)
+                solver.tex_cols = tex
+                solver._col_pad = pad
+                solver._last_cols = cols.copy()
+                solver.upload_count += 1
+            else:
+                solver.cols = live.copy()
+            self.problem.collider_count = count
+            self.problem.colliders = packed
+            self.cols = cols
+            self.payload["colliders"] = colliders
+            for key in ("col_entries", "snap_col_entries", "damped_anchor_bones"):
+                self.cache[key] = cache[key]
+
         def hot_reload_params(self, context, arm):
             """Hot-reload updated body/joint params in place without resetting live poses."""
             settings = context.scene.rbs_settings
-            new_payload, _ = collect_armature_rbsb(context, arm, include_vanilla=True, pose_source="INITIAL")
+            new_payload = _collect_xpbd_payload(context, arm)
             rebuilt = build_problem_from_rbsb(
                 new_payload,
                 lin_stiff_scale=float(settings.gpu_lin_stiff_scale),
@@ -3684,7 +4083,13 @@ if bpy is not None:
             if (
                 rebuilt.body_count != self.problem.body_count
                 or rebuilt.collider_count != self.problem.collider_count
-                or len(rebuilt.body_ignore) != len(self.problem.body_ignore)
+                or not np.array_equal(rebuilt.body_ignore, self.problem.body_ignore)
+                or any((old["name"], old["boneIndex"], old["chainIndex"]) !=
+                       (new["name"], new["boneIndex"], new["chainIndex"])
+                       for old, new in zip(self.payload["bodies"], new_payload["bodies"]))
+                or any((old["name"], old["boneIndex"], old["followMode"]) !=
+                       (new["name"], new["boneIndex"], new["followMode"])
+                       for old, new in zip(self.payload["colliders"], new_payload["colliders"]))
             ):
                 return False
 
@@ -3701,6 +4106,8 @@ if bpy is not None:
             self.cache = _build_rig_cache(arm, new_payload)
             for entry in self.cache["driver_entries"]:
                 bname = entry["bname"]
+                if self.live_names is not None and bname not in self.live_names:
+                    continue
                 if bname not in self.orig_poses:
                     pb = arm.pose.bones.get(bname)
                     if pb is not None:
@@ -3712,6 +4119,8 @@ if bpy is not None:
                         )
             tracked_muted = {(bn, cn) for bn, cn, _orig in self.muted}
             for pb in arm.pose.bones:
+                if self.live_names is not None and pb.name not in self.live_names:
+                    continue
                 for con in pb.constraints:
                     if _is_xpbd_driver_constraint(con):
                         key = (pb.name, con.name)
@@ -3721,9 +4130,7 @@ if bpy is not None:
                         if not con.mute:
                             con.mute = True
             already_fc = {(dp, idx) for dp, idx, _orig in self.muted_fcurves}
-            animated_driven, new_muted_fcs = _mute_static_driven_fcurves(
-                arm, self.cache["driven_names"], already_muted=already_fc
-            )
+            animated_driven, new_muted_fcs = self._preview_curves(arm, already_fc)
             if new_muted_fcs:
                 self.muted_fcurves.extend(new_muted_fcs)
             self.keyed_bones = _collect_animated_keyed_bone_names(arm)
@@ -3735,6 +4142,16 @@ if bpy is not None:
             self.problem.has_body_collisions = rebuilt.has_body_collisions
             self.problem.joint_count = rebuilt.joint_count
             self.solver.p.joint_count = rebuilt.joint_count
+
+            # Keep both sampled transforms, so changing a proxy's layer/shape
+            # cannot inject a bogus surface velocity from the initial pose.
+            if rebuilt.collider_count:
+                live = self.cols.reshape((-1, 6, 4))
+                fresh = rebuilt.colliders.reshape((-1, 6, 4))
+                live[:, (0, 2), 3] = fresh[:, (0, 2), 3]
+                live[:, 4:] = fresh[:, 4:]
+                self.problem.colliders = rebuilt.colliders
+                self.solver.update_kinematics(self.kin, self.cols)
 
             self.solver.reset_state(cur_state.reshape((-1, 4)))
             if isinstance(self.solver, BlenderGpuXpbdSolver) and rebuilt.joint_count != old_joint_count:
@@ -3850,17 +4267,6 @@ if bpy is not None:
                 s, solve_ms, read_ms, bone_ms, total_ms, overlay_zero_readback=use_zero_readback
             )
 
-        def reset(self, scene=None):
-            sc = scene if scene is not None else bpy.data.scenes.get(self.scene_name)
-            arm = bpy.data.objects.get(self.armature_name)
-            if sc is not None and arm is not None:
-                self.snap_to_current_pose(arm, sc, restore_driven=True)
-            else:
-                self.solver.reset_state(self.problem.body_state)
-                s_view = self.problem.body_state.reshape((max(self.problem.body_count, 1), 6, 4))
-                self.last_pos = s_view[:, 0, :3].copy()
-                self.last_rot = s_view[:, 1, :].copy()
-
         def sync_auto_hide_proxies(self, settings):
             should_hide = bool(getattr(settings, "gpu_auto_hide_proxies", True))
             user_visible = bool(getattr(settings, "bodies_visible", True))
@@ -3874,7 +4280,7 @@ if bpy is not None:
         def close(self):
             arm = bpy.data.objects.get(self.armature_name)
             if arm is not None and arm.pose is not None:
-                self.restore_driven_bones(arm, unkeyed_only=False)
+                self.restore_driven_bones(arm, unkeyed_only=self.outside_segment)
                 for bname, cname, orig in self.muted:
                     pb = arm.pose.bones.get(bname)
                     con = pb.constraints.get(cname) if pb is not None else None
@@ -3952,26 +4358,53 @@ if bpy is not None:
             sh.uniform_float("color", (1.0, 0.72, 0.18, 0.95))
             dbatch.draw(sh)
 
+    def _needs_pose_snap(session, frame, playing):
+        delta = frame - session.last_frame
+        return (delta < 0 or delta > (60 if playing else 24)
+                or any(session.last_frame < start <= frame for start in session.segment_starts))
+
+    def _live_segment(session, scene):
+        window = getattr(session, "live_window", None)
+        if window is not None:
+            arm = scene.objects.get(session.armature_name)
+            return (arm is not None and segments.binding_matches(scene, arm)
+                    and segments.requested(scene.rbs_settings) == window
+                    and window[0] <= scene.frame_current <= window[1])
+        if not session.written_windows:
+            return True
+        window = segments.requested(scene.rbs_settings)
+        return (window[0] <= scene.frame_current <= window[1]
+                and not segments.overlap(session.written_windows, window))
+
     def _gpu_frame_change_pre(scene, _depsgraph=None):
         """Apply previously dispatched GPU poses BEFORE Blender skins meshes (single CPU pass)."""
         global _IN_FRAME_HANDLER
         ses = _ACTIVE_SESSION
-        if ses is None or _IN_FRAME_HANDLER or not ses._pending_async_pose:
+        if ses is None or _IN_FRAME_HANDLER:
             return
         if scene.name != ses.scene_name:
             return
         _IN_FRAME_HANDLER = True
         try:
+            if not _live_segment(ses, scene):
+                if not ses.outside_segment:
+                    ses.restore_driven_bones(bpy.data.objects.get(ses.armature_name))
+                ses.outside_segment = True
+                ses._pending_async_pose = False
+                ses._pending_fk_snapshot = None
+                return
             f = int(scene.frame_current)
             df = f - ses.last_frame
             scr = getattr(getattr(bpy, "context", None), "screen", None)
             is_playing = bool(getattr(scr, "is_animation_playing", False)) or ses._force_async_pipeline
-            max_forward_step = 60 if is_playing else 24
-            if df < 0 or df > max_forward_step:
+            if _needs_pose_snap(ses, f, is_playing):
                 ses._pending_async_pose = False
                 ses._pending_fk_snapshot = None
+                # Restore unkeyed channels before Blender evaluates the new frame.
+                # Calling frame_set inside frame_change_post would re-enter handlers.
+                ses.restore_driven_bones(bpy.data.objects.get(ses.armature_name))
                 return
-            if df == 0:
+            if df == 0 or not ses._pending_async_pose:
                 return
             arm = bpy.data.objects.get(ses.armature_name)
             if arm is not None:
@@ -3988,6 +4421,14 @@ if bpy is not None:
             return
         _IN_FRAME_HANDLER = True
         try:
+            if not _live_segment(ses, scene):
+                return
+            if ses.outside_segment:
+                ses.outside_segment = False
+                arm = bpy.data.objects.get(ses.armature_name)
+                if arm is not None:
+                    ses.snap_to_current_pose(arm, scene, depsgraph=depsgraph)
+                return
             f = int(scene.frame_current)
             df = f - ses.last_frame
             if df == 0:
@@ -3999,10 +4440,8 @@ if bpy is not None:
             scr = getattr(getattr(bpy, "context", None), "screen", None)
             is_playing = bool(getattr(scr, "is_animation_playing", False)) or ses._force_async_pipeline
             # Never snap back to rest on normal Drop-Frames playback (e.g. 60 fps viewed at 8 fps -> df=7..8!).
-            # Only snap on backward scrub / timeline loop (df < 0) or an explicit large forward seek.
-            max_forward_step = 60 if is_playing else 24
-            if df < 0 or df > max_forward_step:
-                ses.snap_to_current_pose(arm, scene, restore_driven=True, depsgraph=depsgraph)
+            if _needs_pose_snap(ses, f, is_playing):
+                ses.snap_to_current_pose(arm, scene, depsgraph=depsgraph)
                 return
             ses.last_frame = f
             fps = float(scene.render.fps) / max(float(scene.render.fps_base), 1e-6)
@@ -4040,12 +4479,12 @@ if bpy is not None:
             _LIVE_DRAG_TIMER_ACTIVE = False
             return None
         if ctx.screen is not None and not ctx.screen.is_animation_playing and not _IN_FRAME_HANDLER:
-            if int(ctx.scene.frame_current) == _ACTIVE_SESSION.last_frame:
+            if _live_segment(_ACTIVE_SESSION, ctx.scene) and int(ctx.scene.frame_current) == _ACTIVE_SESSION.last_frame:
                 _ACTIVE_SESSION.step_once(ctx.scene, 1.0 / 30.0)
                 _tag_all_view3d_redraw()
         return 1.0 / 30.0
 
-    def start_xpbd_preview(context, armature=None, require_gpu_in_ui=True):
+    def start_xpbd_preview(context, armature=None, require_gpu_in_ui=True, *, live_names=None):
         """Start live XPBD (GPU) preview (auto-pauses Bullet rigidbody_world)."""
         global _ACTIVE_SESSION, _DRAW_HANDLE
         scene = context.scene
@@ -4053,6 +4492,8 @@ if bpy is not None:
         arm = armature if armature is not None else resolve_target_armature(context)
         if arm is None:
             return None
+        if has_bake(scene):
+            raise RuntimeError(_ui_text(context, "请先删除共享缓存，再启动实时预览", "Delete the shared bake before starting live preview"))
 
         if require_gpu_in_ui and not getattr(bpy.app, "background", False) and not _ensure_gpu_context():
             raise RuntimeError("GPU compute shaders unavailable in current Blender context.")
@@ -4065,7 +4506,8 @@ if bpy is not None:
                 return _ACTIVE_SESSION
             stop_gpu_preview(restore_backend_prop=False)
 
-        _ACTIVE_SESSION = _LiveGpuSession(context, arm, prefer_gpu=True)
+        segments.forget_bullet(scene)
+        _ACTIVE_SESSION = _LiveGpuSession(context, arm, prefer_gpu=True, live_names=live_names)
         if _gpu_frame_change_pre not in bpy.app.handlers.frame_change_pre:
             bpy.app.handlers.frame_change_pre.append(_gpu_frame_change_pre)
         if _gpu_frame_change_post not in bpy.app.handlers.frame_change_post:
@@ -4083,6 +4525,8 @@ if bpy is not None:
     def stop_gpu_preview(restore_backend_prop=False):
         global _ACTIVE_SESSION, _DRAW_HANDLE, _LIVE_DRAG_TIMER_ACTIVE
         _LIVE_DRAG_TIMER_ACTIVE = False
+        if bpy.app.timers.is_registered(_gpu_live_drag_timer):
+            bpy.app.timers.unregister(_gpu_live_drag_timer)
         if _gpu_frame_change_pre in bpy.app.handlers.frame_change_pre:
             bpy.app.handlers.frame_change_pre.remove(_gpu_frame_change_pre)
         if _gpu_frame_change_post in bpy.app.handlers.frame_change_post:
@@ -4108,6 +4552,21 @@ if bpy is not None:
                 _set_backend_prop_silently(sc.rbs_settings, "BULLET_CPU")
         _tag_all_view3d_redraw()
 
+    def refresh_active_gpu_colliders(context, armature, updated_names):
+        """Replace the active preview's collider inputs while preserving solver state."""
+        ses = _ACTIVE_SESSION
+        scene = getattr(context, "scene", None)
+        if (
+            ses is None or scene is None or armature is None
+            or scene.session_uid != ses._scene_uid
+            or armature.session_uid != ses._armature_uid
+            or not scene.rbs_settings.gpu_preview_active
+        ):
+            return None
+        ses.refresh_colliders(context, armature, updated_names)
+        _tag_all_view3d_redraw()
+        return ses
+
     def refresh_active_gpu_session(context=None, armature=None):
         """Rebuild the live XPBD GPU preview session after topology/distance-limit edits."""
         ses = _ACTIVE_SESSION
@@ -4121,7 +4580,7 @@ if bpy is not None:
         if ctx is None or arm is None:
             return None
         try:
-            return start_xpbd_preview(ctx, armature=arm, require_gpu_in_ui=False)
+            return start_xpbd_preview(ctx, armature=arm, require_gpu_in_ui=False, live_names=ses.live_names)
         except RuntimeError:
             return None
 
@@ -4144,19 +4603,31 @@ if bpy is not None:
     def on_solver_backend_updated(settings, context):
         if _SUPPRESS_BACKEND_CB or context is None or getattr(context, "scene", None) is None:
             return
-        backend = str(settings.solver_backend)
-        if backend == "BULLET_CPU":
+        if has_bake(context.scene):
             if _ACTIVE_SESSION is not None or settings.gpu_preview_active:
                 stop_gpu_preview(restore_backend_prop=False)
+            _sync_bake_frame_range_from_cache(context.scene)
+            gpu_cache.resume(context.scene)
+            _tag_all_view3d_redraw()
+            return
+        if settings.frames_bake_running:
             return
         arm = resolve_target_armature(context)
-        if arm is None:
+        if settings.solver_backend == "BULLET_CPU":
+            if _ACTIVE_SESSION is not None or settings.gpu_preview_active:
+                stop_gpu_preview(restore_backend_prop=False)
+            _resume_bullet_world(context.scene, arm)
+            _apply_bake_frame_range(settings, context)
+            return
+        _sync_bullet_drape(context.scene)
+        if arm is None or segments.append_error(context.scene, arm, segments.requested(settings)):
             return
         try:
             start_xpbd_preview(context, armature=arm, require_gpu_in_ui=True)
         except RuntimeError as exc:
             if "GPU compute shaders unavailable" in str(exc):
                 _set_backend_prop_silently(settings, "BULLET_CPU")
+                _resume_bullet_world(context.scene, arm)
             # Otherwise no rigid bodies on active armature yet; keep selected backend for export/later start.
 
     def on_gpu_live_drag_updated(settings, _context):
@@ -4190,8 +4661,10 @@ if bpy is not None:
             ses.sync_auto_hide_proxies(settings)
             _tag_all_view3d_redraw()
 
+    @persistent
     def _rbs_gpu_load_pre(_dummy):
         stop_gpu_preview(restore_backend_prop=False)
+        gpu_cache.suspend_all()
         dispose_gpu_caches()
 
     class AYARBS_OT_gpu_toggle_preview(bpy.types.Operator):
@@ -4201,6 +4674,9 @@ if bpy is not None:
 
         def execute(self, context):
             s = context.scene.rbs_settings
+            if has_bake(context.scene) or s.frames_bake_running:
+                self.report({"WARNING"}, _ui_text(context, "当前正在回放或写入缓存", "Cache playback or writing is active"))
+                return {"CANCELLED"}
             if _ACTIVE_SESSION is not None:
                 stop_gpu_preview(restore_backend_prop=True)
                 self.report({"INFO"}, _ui_text(context, "已停止 GPU 实时预览并恢复 Bullet (CPU)", "Stopped GPU preview (restored Bullet CPU)"))
@@ -4219,47 +4695,39 @@ if bpy is not None:
             self.report({"INFO"}, f"XPBD GPU Preview active ({ses.solver.backend_name}, Bullet paused)")
             return {"FINISHED"}
 
-    class AYARBS_OT_gpu_reset_state(bpy.types.Operator):
+    def reset_active_gpu_session(scene, armature, bones):
+        """Snap only the matching preview to the manually cleared chain pose."""
+        session = _ACTIVE_SESSION
+        if (session is None or scene.session_uid != session._scene_uid
+                or armature.session_uid != session._armature_uid):
+            return False
+        # Live preview writes quaternions. Recover each original rotation mode
+        # and keep the cleared channels as the baseline for stop/seek, without
+        # restoring unrelated driven bones or re-evaluating the current frame.
+        for bone in bones:
+            saved = session.orig_poses.get(bone.name)
+            if saved is not None:
+                bone.rotation_mode = saved[0]
+                session.orig_poses[bone.name] = (
+                    saved[0], bone.rotation_quaternion.copy(),
+                    bone.rotation_euler.copy(), bone.location.copy(),
+                )
+        session.snap_to_current_pose(armature, scene)
+        _tag_all_view3d_redraw()
+        return True
+
+    class AYARBS_OT_gpu_reset_state(_ResetChainPose, bpy.types.Operator):
         bl_idname = "rbs.gpu_reset_state"
         bl_label = "Reset GPU XPBD State"
-        bl_description = "Snap active XPBD (GPU) bodies to the current frame's armature pose with zero velocity"
-
-        def execute(self, context):
-            if _ACTIVE_SESSION is not None:
-                _ACTIVE_SESSION.reset(scene=context.scene)
-                _tag_all_view3d_redraw()
-                self.report({"INFO"}, _ui_text(context, "已将 GPU 刚体对齐到当前帧姿态", "Snapped GPU XPBD state to current pose"))
-            return {"FINISHED"}
 
     class AYARBS_OT_gpu_bake_to_frames(bpy.types.Operator):
+        """Compatibility entry point. Only an existing, reviewed cache may be written."""
         bl_idname = "rbs.gpu_bake_to_frames"
-        bl_label = "GPU Batch Bake Keyframes"
-        bl_description = "Batch-simulate frames on XPBD (GPU) with Bullet paused and write bone rotation F-Curves via foreach_set"
+        bl_label = "Write GPU Cache to Keyframes"
+        bl_options = {"INTERNAL"}
 
         def execute(self, context):
-            arm = resolve_target_armature(context)
-            if arm is None:
-                self.report({"ERROR"}, _ui_text(context, "请先选中骨架。", "Select an armature first."))
+            if gpu_bake_cache_info(context) is None:
+                self.report({"WARNING"}, _ui_text(context, "当前骨架没有 GPU 烘焙缓存", "No GPU cache on this armature"))
                 return {"CANCELLED"}
-            s = context.scene.rbs_settings
-            if _ACTIVE_SESSION is not None:
-                stop_gpu_preview(restore_backend_prop=False)
-            try:
-                res = bake_gpu_xpbd_to_frames(
-                    context,
-                    arm,
-                    frame_start=int(s.bake_frame_start),
-                    frame_end=int(s.bake_frame_end),
-                    preroll=int(s.bake_preroll_frames),
-                    step=int(s.frames_bake_step),
-                    prefer_gpu=True,
-                )
-            except Exception as exc:
-                self.report({"ERROR"}, str(exc))
-                return {"CANCELLED"}
-            s.gpu_active_backend = res["backend"]
-            self.report(
-                {"INFO"},
-                f"GPU Bake done ({res['backend']}): {res['frames']} keys x {res['bones']} bones in {res['elapsed_sec']:.3f}s",
-            )
-            return {"FINISHED"}
+            return bpy.ops.rbs.bake_to_frames()

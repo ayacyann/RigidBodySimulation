@@ -74,8 +74,13 @@ class AYARBS_OT_apply_collision_layers(bpy.types.Operator):
             f"{proxy_count} 个刚体代理（选中骨骼及其子骨骼）与 "
             f"{collider_count} 个碰撞体（仅选中骨骼）"
         )
-        union = _proxy_layer_union(arm.name)
+        if proxy_count:
+            _, union = _sync_collider_layers(arm.name)
+        else:
+            union = _proxy_layer_union(arm.name)
         overlap = any(layers[index] and union[index] for index in range(len(layers)))
+        from .gpu_solver import hot_reload_active_gpu_params
+        hot_reload_active_gpu_params(context, armature=arm)
         if collider_count and not overlap:
             # Both sides must share a layer or the collider silently stops blocking
             # the chain, which is easy to do by accident with a manual selection.
@@ -84,8 +89,6 @@ class AYARBS_OT_apply_collision_layers(bpy.types.Operator):
                 message + "；注意：该层与刚体代理使用的层没有交集，这些碰撞体将不再阻挡代理",
             )
         else:
-            from .gpu_solver import hot_reload_active_gpu_params
-            hot_reload_active_gpu_params(context, armature=arm)
             self.report({"INFO"}, message)
         return {"FINISHED"}
 
@@ -423,13 +426,14 @@ class AYARBS_OT_build_chain(bpy.types.Operator):
             if existing_ik_bones:
                 _freeze_helpers_on_ik_chain(arm, existing_ik_bones)
             _freeze_colliders_on_simulated_bones(arm)
+            _sync_collider_layers(arm.name)
             _stabilize_body_collider_overlaps(arm.name)
             _set_body_proxy_visibility(arm.name, settings.bodies_visible)
             _rebuild_follow_object_cache()
         arm.data.bones.active = arm.data.bones.get(root_bone_name)
         _remove_nonphysics_rigid_bodies()
-        _sync_collider_layers(arm.name)
         _normalize_rigid_body_animation(arm.name)
+        _sync_bullet_drape(context.scene)
         if saved_dist_limits:
             for d_ba, d_bb, d_mult, d_init, d_min_mult in saved_dist_limits:
                 if _find_body_proxy(arm, d_ba) is not None or _find_body_proxy(arm, d_bb) is not None:
@@ -453,140 +457,325 @@ class AYARBS_OT_build_chain(bpy.types.Operator):
         self.report({"INFO"}, f"已生成 {len(chain)} 个动态刚体；根骨骼 {root_bone_name} 保持动画跟随")
         return {"FINISHED"}
 
-class AYARBS_OT_reset_body_positions(bpy.types.Operator):
-    bl_idname = "rbs.reset_body_positions"
-    bl_label = "重置刚体位置"
-    bl_description = "将当前骨架的刚体代理和关节重置到对应骨骼的当前姿态"
+
+_NEUTRAL_CHANNELS = {
+    "location": (0.0, 0.0, 0.0),
+    "rotation_euler": (0.0, 0.0, 0.0),
+    "rotation_quaternion": (1.0, 0.0, 0.0, 0.0),
+    "rotation_axis_angle": (0.0, 0.0, 1.0, 0.0),
+    "scale": (1.0, 1.0, 1.0),
+}
+
+
+def _future_only_paths(arm, paths, end):
+    """Exclude any property with real animation in or before this shot."""
+    from .frames import _frames_curve_collections
+
+    candidates, excluded = set(), set()
+    for _collection, fc in _frames_curve_collections(arm):
+        path = fc.data_path
+        if path not in paths or fc.mute:
+            continue
+        if (fc.extrapolation == "CONSTANT" and not fc.modifiers and fc.keyframe_points
+                and fc.keyframe_points[0].co.x > end):
+            candidates.add(path)
+        else:
+            excluded.add(path)
+    excluded.update(fc.data_path for fc in arm.animation_data.drivers)
+    return candidates - excluded
+
+
+def _remember_reset_range(scene, arm, proxies):
+    """A later shot's first key would otherwise pull a cleared chain back on frame_set."""
+    from .frames import _bone_data_path
+
+    key = (scene.session_uid, arm.session_uid)
+    _RESET_RANGES.pop(key, None)
+    ad = arm.animation_data
+    settings = scene.rbs_settings
+    start, end = settings.bake_frame_start, settings.bake_frame_end
+    if (ad is None or ad.action is None or not start <= scene.frame_current <= end
+            or (ad.use_nla and any(not track.mute for track in ad.nla_tracks))):
+        return
+    paths = {
+        _bone_data_path(obj["rbs_bone"], prop): (obj["rbs_bone"], prop, obj.name)
+        for obj in proxies for prop in _NEUTRAL_CHANNELS
+    }
+    future = _future_only_paths(arm, paths, end)
+    if future:
+        _RESET_RANGES[key] = (
+            arm.name, ad.action.session_uid, getattr(ad, "action_slot_handle", 0),
+            start, end, {path: paths[path] for path in future},
+        )
+
+
+def _apply_reset_range(scene):
+    """Keep only the explicitly reset, extrapolated channels neutral for this shot."""
+    # Called by frame_change_post. Blender evaluates changes after this callback.
+    for key, (arm_name, action_id, slot, start, end, paths) in list(_RESET_RANGES.items()):
+        if key[0] != scene.session_uid:
+            continue
+        arm = scene.objects.get(arm_name)
+        ad = arm.animation_data if arm else None
+        if (not start <= scene.frame_current <= end or ad is None or ad.action is None
+                or arm.session_uid != key[1] or ad.action.session_uid != action_id
+                or getattr(ad, "action_slot_handle", 0) != slot
+                or (ad.use_nla and any(not track.mute for track in ad.nla_tracks))):
+            del _RESET_RANGES[key]
+            continue
+        # Re-check ownership and actual keys so an edit or removed chain
+        # immediately wins. No curve, keyframe or mute flag is ever changed.
+        future = _future_only_paths(arm, paths, end)
+        for path in tuple(paths):
+            name, prop, owner = paths[path]
+            obj = scene.objects.get(owner)
+            bone = arm.pose.bones.get(name)
+            if (path not in future or bone is None or obj is None or not obj.get("rbs_generated")
+                    or obj.get("rbs_armature") != arm_name or obj.get("rbs_bone") != name
+                    or obj.get("rbs_kind") not in {"BODY", "ANCHOR"}):
+                del paths[path]
+                continue
+            if tuple(getattr(bone, prop)) != _NEUTRAL_CHANNELS[prop]:
+                setattr(bone, prop, _NEUTRAL_CHANNELS[prop])
+        if not paths:
+            del _RESET_RANGES[key]
+
+
+def _reset_pose_matrices(scene, arm, evaluated):
+    """Read freshly reset chain transforms before Blender's second evaluation pass."""
+    reset = _RESET_RANGES.get((scene.session_uid, arm.session_uid))
+    if not reset or not reset[3] <= scene.frame_current <= reset[4]:
+        return None
+    # On a backwards seek the solver snaps during frame_change_post. Evaluated
+    # matrices still contain extrapolated animation from the following shot.
+    # Compose the just-reset local channels with the animated parent directly.
+    names = {name for name, _channel, _proxy in reset[5].values()}
+    bones = [arm.pose.bones[n] for n in names if n in arm.pose.bones]
+    matrices = {}
+    for pb in sorted(bones, key=lambda b: len(b.parent_recursive)):
+        parent = pb.parent
+        args = {}
+        if parent is not None:
+            args = {
+                "parent_matrix": matrices.get(parent.name, evaluated.pose.bones[parent.name].matrix),
+                "parent_matrix_local": parent.bone.matrix_local,
+            }
+        matrices[pb.name] = pb.bone.convert_local_to_pose(
+            pb.matrix_basis, pb.bone.matrix_local, **args,
+        )
+    return matrices
+
+
+def _chain_pose_targets(scene, arm):
+    """Only generated body bones and their own roots belong to a chain."""
+    kinds = CHAIN_OBJECT_KINDS | DISTANCE_OBJECT_KINDS
+    objects = [
+        obj for obj in scene.objects
+        if obj.get("rbs_generated") and obj.get("rbs_armature") == arm.name
+        and obj.get("rbs_kind") in kinds
+    ]
+    bodies = [
+        obj for obj in objects
+        if obj.get("rbs_kind") == "BODY" and obj.rigid_body is not None
+        and obj.get("rbs_bone", "") in arm.pose.bones
+    ]
+    chain_ids = {body.get("rbs_chain_id") for body in bodies}
+    # rbs_follow_bone is the animated parent. Never expand through parents,
+    # descendants, selection, colliders, IK helpers or distance endpoints.
+    anchors = [
+        obj for obj in objects
+        if obj.get("rbs_kind") == "ANCHOR" and obj.get("rbs_chain_id") in chain_ids
+        and obj.get("rbs_bone", "") in arm.pose.bones
+    ]
+    # Only realign secondary helpers that belong to one of these chains.
+    body_names = {body.name for body in bodies}
+    distance_ids = {
+        obj["rbs_dist_id"] for obj in objects
+        if obj.get("rbs_kind") == "DISTANCE_CONSTRAINT" and obj.get("rbs_dist_id")
+        and (obj.get("rbs_endpoint_a") in body_names or obj.get("rbs_endpoint_b") in body_names)
+    }
+    helpers = [
+        obj for obj in objects
+        if (obj.get("rbs_kind") in {"CONSTRAINT", "ROOT_FOLLOW"} and obj.get("rbs_chain_id") in chain_ids)
+        or (obj.get("rbs_kind") in DISTANCE_OBJECT_KINDS and obj.get("rbs_dist_id") in distance_ids)
+    ]
+    return bodies, anchors, helpers
+
+
+def _chain_simulation_drivers(arm, proxies):
+    """Identify the generated constraints even if the old mute list was lost."""
+    chains = {}
+    for obj in proxies:
+        chains.setdefault(obj["rbs_bone"], set()).add(obj.get("rbs_chain_id"))
+    for name, chain_ids in chains.items():
+        bone = arm.pose.bones[name]
+        for con in bone.constraints:
+            if con.name == SIMULATION_LIMIT_ROTATION_NAME and con.type == "LIMIT_ROTATION":
+                yield name, con
+                continue
+            location = con.name == f"{PREFIX}SIMULATION_LOCATION" and con.type == "COPY_LOCATION"
+            rotation = con.name == f"{PREFIX}SIMULATION_ROTATION" and con.type == "DAMPED_TRACK"
+            follow = con.name.startswith(DAMPED_FOLLOW_PREFIX) and con.type == "DAMPED_TRACK"
+            if not (location or rotation or follow):
+                continue
+            target = con.target
+            # The connected-bone angle clamp may read the parent's tail.
+            if location and target == arm and bone.parent and con.subtarget == bone.parent.name:
+                yield name, con
+            elif (target and target.get("rbs_generated") and target.get("rbs_armature") == arm.name
+                  and target.get("rbs_chain_id") in chain_ids
+                  and target.get("rbs_kind") in ({"ROOT_FOLLOW", "BODY"} if follow else {"DRIVER", "BODY"})):
+                yield name, con
+
+
+def _reset_chain_proxies(scene, arm, bodies, anchors, helpers):
+    """Sample the cleared pose while the generated drivers are muted."""
+    from .distance_limit import reset_distance_limits_for_armature
+
+    # Snapshot every target before moving any proxy, including the joint pivots.
+    targets = {}
+    for body in bodies:
+        bone = arm.pose.bones[body["rbs_bone"]]
+        head, tail, _delta, _length = _bone_points(arm, bone)
+        world = _bone_world_rotation(arm, bone).to_matrix().to_4x4()
+        world.translation = (head + tail) * 0.5
+        targets[body.name] = (world, head, tail)
+
+    root_targets = {}
+    for anchor in anchors:
+        root = arm.pose.bones[anchor["rbs_bone"]]
+        world = _bone_world_rotation(arm, root).to_matrix().to_4x4()
+        world.translation = _bone_points(arm, root)[1]
+        root_targets[root.name] = world
+        anchor.matrix_world = world
+        # A chain built in a posed frame can have a non-neutral follow offset.
+        # Rebase it or the next depsgraph update will undo the reset.
+        follow = arm.pose.bones.get(anchor.get("rbs_follow_bone", ""))
+        base = arm.matrix_world @ follow.matrix if follow else arm.matrix_world
+        anchor["rbs_root_follow_matrix"] = _flatten_matrix(base.inverted_safe() @ world)
+        anchor["rbs_sync_anchor_matrix"] = _flatten_matrix(world)
+        # Only dynamic bodies are released when the timeline moves.
+        for key in ("rbs_initial_follow_pending", "rbs_initial_follow_frame"):
+            if key in anchor:
+                del anchor[key]
+
+    for body in bodies:
+        world, head, tail = targets[body.name]
+        body.matrix_world = world
+        # Recompute the hidden driver offsets, including inherited scale.
+        inverse = world.inverted_safe()
+        for key, point in (("rbs_head_target_name", head), ("rbs_tail_target_name", tail)):
+            driver = scene.objects.get(body.get(key, ""))
+            if (driver and driver.parent == body and driver.get("rbs_generated")
+                    and driver.get("rbs_kind") == "DRIVER" and driver.get("rbs_armature") == arm.name):
+                driver.location = inverse @ point
+
+    for obj in helpers:
+        if obj.get("rbs_kind") == "ROOT_FOLLOW":
+            # On a curved chain, tracking the first child's center would
+            # rotate the root as soon as its DAMPED_TRACK is unmuted. Aim
+            # along the cleared root until normal frame updates resume.
+            target = root_targets.get(obj.get("rbs_bone", ""))
+            if target is not None:
+                obj.matrix_world = target
+        if obj.get("rbs_kind") != "CONSTRAINT" or obj.rigid_body_constraint is None:
+            continue
+        child = obj.rigid_body_constraint.object2
+        if child is None or child.name not in targets:
+            continue
+        world, head, _tail = targets[child.name]
+        # Root joints must remain parented even with Blender's .001 suffix.
+        if obj.parent is not None and not _is_root_joint_object(obj):
+            obj.parent = None
+        pivot = world.copy() if obj.get("rbs_joint_aligned") else obj.matrix_world.copy()
+        pivot.translation = head
+        obj.matrix_world = pivot
+
+    reset_distance_limits_for_armature(arm, objects=helpers)
+    objects = bodies + anchors + helpers
+    _normalize_rigid_body_animation(arm.name, objects=objects)
+    # Mid-simulation Bullet otherwise immediately replaces the new world
+    # transforms with its old point-cache sample. Use the existing one-frame
+    # hand-off. A bake also releases these bodies before it starts.
+    world = scene.rigidbody_world
+    if world and world.enabled and scene.frame_current_final > world.point_cache.frame_start:
+        for obj in objects:
+            if obj.get("rbs_kind") in {"BODY", "DISTANCE_LINK"} and obj.rigid_body:
+                obj.rigid_body.kinematic = True
+                obj["rbs_initial_follow_frame"] = int(scene.frame_current)
+                obj["rbs_initial_follow_pending"] = True
+        _rebuild_follow_object_cache()
+
+
+class _ResetChainPose:
+    """Both manual reset buttons use the same chain-only operation."""
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
-        return context.object is not None and context.object.type == "ARMATURE"
+        arm = context.object
+        return arm is not None and arm.type == "ARMATURE" and arm.mode != "EDIT"
+
+    @classmethod
+    def description(cls, context, _properties):
+        return _ui_text(
+            context,
+            "重置当前骨架所有刚体链（含链根）的位置、旋转和缩放，再对齐刚体。保留其他骨骼和所有关键帧",
+            "Clear local transforms on all rigid-body chains of this armature, including roots, "
+            "then align the bodies. Keep other bones and all keyframes",
+        )
 
     def execute(self, context):
-        arm = context.object
-        scene = context.scene
-        frame = int(scene.frame_current)
-        bodies = [
-            obj for obj in bpy.data.objects
-            if obj.get("rbs_generated")
-            and obj.get("rbs_kind") == "BODY"
-            and obj.get("rbs_armature") == arm.name
-            and obj.rigid_body is not None
-        ]
+        from .bake import has_bake, _resume_bullet_world
+        from .gpu_solver import reset_active_gpu_session
+
+        arm, scene = context.object, context.scene
+        if has_bake(scene) or _rigid_body_cache_is_baking(scene) or scene.rbs_settings.frames_bake_running:
+            self.report({"WARNING"}, _ui_text(context, "烘焙中或已有缓存，无法重置", "Cannot reset during a bake or with a baked cache"))
+            return {"CANCELLED"}
+        bodies, anchors, helpers = _chain_pose_targets(scene, arm)
         if not bodies:
-            self.report({"WARNING"}, "当前骨架没有可重置的刚体代理")
+            self.report({"WARNING"}, _ui_text(context, "当前骨架没有可重置的刚体链", "No rigid-body chains on this armature"))
             return {"CANCELLED"}
 
-        # Temporarily mute generated bone drivers. Otherwise moving BODY_01
-        # changes the root pose while BODY_02 is still being sampled, so the
-        # reset target itself moves during the operation.
-        muted = []
-        for pose_bone in arm.pose.bones:
-            for constraint in pose_bone.constraints:
-                if constraint.name.startswith((f"{PREFIX}SIMULATION", DAMPED_FOLLOW_PREFIX)):
-                    muted.append((constraint, bool(constraint.mute)))
-                    constraint.mute = True
-        try:
-            bpy.context.view_layer.update()
-            target_matrices = {}
-            for body in bodies:
-                pose_bone = arm.pose.bones.get(str(body.get("rbs_bone", "")))
-                if pose_bone is None:
-                    continue
-                head, tail, _delta, _length = _bone_points(arm, pose_bone)
-                matrix = _bone_world_rotation(arm, pose_bone).to_matrix().to_4x4()
-                matrix.translation = (head + tail) * 0.5
-                target_matrices[body.name] = matrix
+        if scene.rbs_settings.solver_backend == "BULLET_CPU":
+            _resume_bullet_world(scene, arm)
+        names = {obj["rbs_bone"] for obj in bodies + anchors}
+        bones = [arm.pose.bones[name] for name in names]
+        drivers = [
+            con for bone in bones for con in bone.constraints
+            if not con.mute and con.name.startswith((f"{PREFIX}SIMULATION", DAMPED_FOLLOW_PREFIX))
+        ]
+        with _suspend_follow_handlers():
+            try:
+                for con in drivers:
+                    con.mute = True
+                # Direct channel writes ignore selection and auto-keying. Do not
+                # frame_set here: it would reapply animation before we sample.
+                for bone in bones:
+                    for channel, value in _NEUTRAL_CHANNELS.items():
+                        setattr(bone, channel, value)
+                context.view_layer.update()
+                reset_active_gpu_session(scene, arm, bones)
+                _reset_chain_proxies(scene, arm, bodies, anchors, helpers)
+                _remember_reset_range(scene, arm, bodies + anchors)
+                context.view_layer.update()
+            finally:
+                for con in drivers:
+                    con.mute = False
+                context.view_layer.update()
 
-            anchors = [
-                obj for obj in bpy.data.objects
-                if obj.get("rbs_kind") == "ANCHOR"
-                and obj.get("rbs_armature") == arm.name
-                and obj.get("rbs_generated")
-            ]
-            for anchor in anchors:
-                root_bone = arm.pose.bones.get(str(anchor.get("rbs_bone", "")))
-                if root_bone is not None:
-                    world = _bone_world_rotation(arm, root_bone).to_matrix().to_4x4()
-                    world.translation = _bone_points(arm, root_bone)[1]
-                    anchor.matrix_world = world
-
-            for body in bodies:
-                matrix = target_matrices.get(body.name)
-                if matrix is None:
-                    continue
-                body.rigid_body.kinematic = True
-                body.matrix_world = matrix
-                body["rbs_initial_follow_pending"] = True
-                body["rbs_initial_follow_frame"] = frame
-
-            # Reset joint pivots and (for aligned joints) world orientations to the
-            # child bone head. Keep every root joint parented to its passive anchor,
-            # even when Blender appended .001/.002 suffixes on multi-chain armatures.
-            for joint in bpy.data.objects:
-                if (
-                    not joint.get("rbs_generated")
-                    or joint.get("rbs_kind") != "CONSTRAINT"
-                    or joint.get("rbs_armature") != arm.name
-                    or joint.rigid_body_constraint is None
-                ):
-                    continue
-                child = joint.rigid_body_constraint.object2
-                child_bone = (
-                    arm.pose.bones.get(str(child.get("rbs_bone", "")))
-                    if child is not None and child.get("rbs_kind") == "BODY"
-                    else None
-                )
-                if child_bone is None:
-                    continue
-                child_head = _bone_points(arm, child_bone)[0]
-                is_root = _is_root_joint_object(joint)
-                if is_root:
-                    if joint.get("rbs_joint_aligned"):
-                        world = _bone_world_rotation(arm, child_bone).to_matrix().to_4x4()
-                        world.translation = child_head
-                        joint.matrix_world = world
-                    continue
-                if joint.parent is not None:
-                    joint.parent = None
-                if joint.get("rbs_joint_aligned"):
-                    world = _bone_world_rotation(arm, child_bone).to_matrix().to_4x4()
-                    world.translation = child_head
-                    joint.matrix_world = world
-                else:
-                    joint.matrix_world.translation = child_head
-
-            for anchor in anchors:
-                anchor["rbs_sync_anchor_matrix"] = _flatten_matrix(anchor.matrix_world)
-                anchor["rbs_initial_follow_pending"] = True
-                anchor["rbs_initial_follow_frame"] = frame
-
-            _update_dynamic_root_anchors()
-            _update_root_follow_targets()
-            _update_static_ik_helpers(scene, None)
-            from .distance_limit import reset_distance_limits_for_armature
-            reset_distance_limits_for_armature(arm)
-            released, reasserted = _normalize_rigid_body_animation(arm.name)
-            bpy.context.view_layer.update()
-        finally:
-            for constraint, was_muted in muted:
-                try:
-                    constraint.mute = was_muted
-                except ReferenceError:
-                    pass
-            bpy.context.view_layer.update()
-        message = (
-            f"已将 {len(bodies)} 个刚体代理重置到对应骨骼中心"
-            "（含跟随状态与动画选项）"
-        )
-        if released or reasserted:
-            message += (
-                f"（动画选项：{released} 个刚体代理已关闭，"
-                f"{reasserted} 个被动刚体已确保勾选）"
-            )
-        self.report({"INFO"}, message)
+        self.report({"INFO"}, _ui_text(
+            context,
+            f"已重置 {len(names)} 根刚体链骨骼，对齐 {len(bodies)} 个刚体",
+            f"Reset {len(names)} chain bones and aligned {len(bodies)} rigid bodies",
+        ))
         return {"FINISHED"}
+
+
+class AYARBS_OT_reset_body_positions(_ResetChainPose, bpy.types.Operator):
+    bl_idname = "rbs.reset_body_positions"
+    bl_label = "重置刚体位置"
 
 
 def _bound_subsurf_modifiers(armature):
@@ -1455,6 +1644,10 @@ class AYARBS_OT_apply_chain_settings(bpy.types.Operator):
                     setattr(con, f"use_spring_ang_{axis}", use_ang_spring)
                     setattr(con, f"spring_stiffness_ang_{axis}", ang_stiff)
                     setattr(con, f"spring_damping_ang_{axis}", ang_damp)
+                # Values above are a fresh preset, independent of prior calibration.
+                if _BULLET_ORIGINAL_ANGLES in joint:
+                    del joint[_BULLET_ORIGINAL_ANGLES]
+                _set_bullet_drape(joint, settings.solver_backend == "BULLET_CPU" and settings.bullet_natural_drape)
                 # Align legacy unaligned joints to their child bone axis when enabling limits.
                 if use_angle_limit and not joint.get("rbs_joint_aligned") and child is not None:
                     child_pb = arm.pose.bones.get(str(child.get("rbs_bone", "")))
@@ -1510,7 +1703,8 @@ class AYARBS_OT_toggle_physics_mute(bpy.types.Operator):
         arm = context.object
         currently_muted = bool(arm.get("rbs_physics_muted", False))
         # Avoid fighting constraints already muted by Bake to Frames.
-        baked_muted = {
+        from . import segments
+        baked_muted = set() if segments.missing_action(context.scene, arm) else {
             (str(item[0]), str(item[1]), str(item[2]))
             for item in _read_scene_json_list(context.scene, "rbs_frames_muted_constraints")
             if isinstance(item, (list, tuple)) and len(item) >= 3
@@ -1648,6 +1842,8 @@ class AYARBS_OT_remove_chain(bpy.types.Operator):
         if "rbs_physics_muted_list" in arm:
             del arm["rbs_physics_muted_list"]
         _invalidate_ui_cache()
+        from .gpu_solver import refresh_active_gpu_session
+        refresh_active_gpu_session(context, armature=arm)
         self.report({"INFO"}, "已删除当前骨架的刚体链")
         return {"FINISHED"}
 
@@ -1680,5 +1876,7 @@ class AYARBS_OT_remove_chain_selected(bpy.types.Operator):
         if not removed:
             self.report({"WARNING"}, "选中的骨骼没有找到刚体链生成内容")
             return {"CANCELLED"}
+        from .gpu_solver import refresh_active_gpu_session
+        refresh_active_gpu_session(context, armature=arm)
         self.report({"INFO"}, f"已删除 {removed_bones} 根选中骨骼的刚体绑定（共移除 {removed} 个生成对象）")
         return {"FINISHED"}

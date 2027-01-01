@@ -90,6 +90,7 @@ _DYNAMIC_ROOT_ANCHOR_NAMES = set()
 _ROOT_FOLLOW_TARGET_NAMES = set()
 _STATIC_IK_HELPER_NAMES = set()
 _FOLLOW_RELEASE_NAMES = set()
+_RESET_RANGES = {}  # Transient per-scene, per-armature manual resets. No RNA references.
 _SUSPEND_FOLLOW_DEPTH = 0
 
 
@@ -159,6 +160,7 @@ _PROPERTY_TOOLTIPS = {
     "Root Follow Strength": "根骨骼跟随强度：根骨骼跟随动画父物体移动的强度。",
     "Damped Follow Strength": "阻尼跟随强度：选中骨骼跟随第一根子骨骼刚体代理的约束影响。",
     "Chain Spring Stiffness": "链条弹簧刚度：面板值按 1–100 显示，创建刚体时内部乘以 10000。",
+    "Soften generated Bullet angular springs for gravity-driven drape. Keep linear springs and XPBD unchanged": "降低插件生成的 Bullet 角弹簧刚度和阻尼，让发梢、裙摆更容易自然下垂。关闭可恢复原值，线性弹簧和 XPBD 参数保持不变。",
     "Chain Spring Damping": "链条弹簧阻尼：面板值按 1–100 显示，创建刚体时内部乘以 10000。",
     "Collider Radius": "碰撞体半径：骨骼碰撞体的半径或半厚度。",
     "Collider Shape": "碰撞形状：骨骼碰撞体使用的形状。",
@@ -180,11 +182,12 @@ _PROPERTY_TOOLTIPS = {
     "Tip multiplier for body mass from chain root (1.0) to tip": "末端质量倍率：从链根（1.0）到末端线性渐变刚体质量（发梢更轻可减少末端抽搐）。",
     "Tip multiplier for spring stiffness from chain root (1.0) to tip": "末端刚度倍率：从链根（1.0）到末端线性渐变弹簧刚度。",
     "Tip multiplier for max swing angle from chain root (1.0) to tip": "末端摆动角倍率：从链根（1.0）到末端线性渐变最大摆动角度（如 1.5 表示发根紧、发梢松）。",
-    "Which armatures or chains to bake into bone keyframes": "烘焙范围：选择仅烘焙当前骨架、仅选中链，或场景中全部骨架。",
+    "Which armatures or chains to bake into bone keyframes": "烘焙范围：选择当前骨架、当前骨架全部刚体链，或仅选中链。",
     "Only write rotation channels and omit location curves to reduce keyframe data size": "仅旋转通道：跳过位置曲线以减少约 43% 的关键帧数据体积。",
     "Sample and write one keyframe every N frames": "采样步长：每隔 N 帧采样并写入一次关键帧。",
     "Copy the active action to a new action before baking so original keyframes stay untouched": "烘焙到新动作：先复制当前 Action 再写入烘焙关键帧，保留原始动画不被修改。",
-    "Number of preroll settle frames inserted before the scene start frame": "预热帧数：在场景起始帧之前预留的物理自然下垂帧数（支持负帧）。",
+    "First keyframe of this segment. Preroll is simulated separately": "本段写入的第一帧，预热由求解器单独处理。",
+    "Settle each segment at its initial pose without writing preroll keys": "每段从本段首帧姿态独立预热，预热不写入关键帧，不会覆盖上一段。",
     "Temporal quaternion smoothing for live GPU preview (0 = raw physics, higher = smoother)": "实时姿态平滑：对 GPU 预览骨骼旋转做帧率无关球面插值滤波（0 = 原始物理，越大越顺滑）。",
     "Automatically hide frozen Bullet body proxy meshes while XPBD (GPU) preview is active, and restore when switching back": "GPU 预览时自动隐藏静止的白色 Bullet 刚体代理网格，切回 Bullet (CPU) 时按原设置自动恢复。",
     "Pipeline GPU readback into frame_change_pre during playback to eliminate double CPU armature skinning and overlap GPU compute with viewport draw": "播放单遍加速：动画播放时将 GPU 求解与视口渲染异步重叠，并在下一帧求值前写骨，避免每帧重复计算两遍 CPU 蒙皮（暂停拖帧时自动保持严格同帧）。",
@@ -294,9 +297,10 @@ def _armature_stats_cached(armature, scene=None):
     obj_count = len(bpy.data.objects)
     muted_flag = bool(armature.get("rbs_physics_muted", False))
     scene_obj = scene or _current_scene()
-    baked_record = _read_scene_json_list(scene_obj, "rbs_frames_baked_bones") if scene_obj is not None else []
-    baked_count = len(baked_record)
-    cache_key = (armature.name, _UI_CACHE_GENERATION, obj_count, muted_flag, baked_count)
+    from .segments import written_ranges
+    # Reuse the range index instead of decoding every bone from every segment on redraw.
+    windows = written_ranges(scene_obj, armature)
+    cache_key = (armature.name, _UI_CACHE_GENERATION, obj_count, muted_flag, windows)
     cached = _ARMATURE_STATS_CACHE.get(armature.name)
     if cached is not None and cached[0] == cache_key:
         return cached[1]
@@ -318,10 +322,7 @@ def _armature_stats_cached(armature, scene=None):
             colliders += 1
         elif kind == "CONSTRAINT":
             joints += 1
-    has_baked_frames = any(
-        isinstance(entry, (list, tuple)) and len(entry) >= 1 and entry[0] == arm_name
-        for entry in baked_record
-    )
+    has_baked_frames = bool(windows)
     stats = (len(chains), bodies, colliders, joints, muted_flag, has_baked_frames)
     _ARMATURE_STATS_CACHE[arm_name] = (cache_key, stats)
     return stats
@@ -467,8 +468,18 @@ def _bake_frames_scope_items(self, context):
     """Return localized items for the bake-to-frames target scope enum."""
     return [
         ("ACTIVE_ARMATURE", _ui_text(context, "当前骨架", "Active Armature"), ""),
+        ("ALL_CHAINS", _ui_text(context, "全部链", "All Chains"), ""),
         ("SELECTED_CHAINS", _ui_text(context, "仅选中链", "Selected Chains"), ""),
-        ("ALL_ARMATURES", _ui_text(context, "全部骨架", "All Armatures"), ""),
+    ]
+
+
+def _delete_frames_scope_items(self, context):
+    """Deletion never offers a whole-armature fallback."""
+    return [
+        ("SELECTED_CHAINS", _ui_text(context, "仅选中链", "Selected Chains"),
+         _ui_text(context, "选中任意一根链骨骼即可指定整条链", "Select any member to include its entire chain")),
+        ("ALL_CHAINS", _ui_text(context, "全部链", "All Chains"),
+         _ui_text(context, "仅当前骨架的全部刚体链", "All rigid body chains on the active armature")),
     ]
 
 
@@ -527,14 +538,10 @@ def _ensure_reference_armature(armature):
     if armature.animation_data is not None and armature.animation_data.action is not None:
         reference.animation_data_create()
         reference.animation_data.action = armature.animation_data.action
-        # Sync Blender 4.4+/5.x slotted action binding when available.
-        if hasattr(armature.animation_data, "action_slot") and hasattr(reference.animation_data, "action_slot"):
-            src_slot = getattr(armature.animation_data, "action_slot", None)
-            if src_slot is not None:
-                try:
-                    reference.animation_data.action_slot = src_slot
-                except (AttributeError, RuntimeError, TypeError):
-                    pass
+        # Share only this armature's slot when the Action has several owners.
+        src_slot = armature.animation_data.action_slot
+        if src_slot is not None:
+            reference.animation_data.action_slot = src_slot
     reference.matrix_world = armature.matrix_world.copy()
     reference.hide_viewport = True
     reference.hide_render = True
@@ -1029,6 +1036,64 @@ def _set_mask(rb, mask):
         rb.collision_collections[i] = bool(value)
 
 
+# The 10,000x linear spring conversion used to prevent stretching also
+# multiplies the angular torque. Keep Bullet's angular response separate.
+_BULLET_DRAPE_FACTOR = 0.005
+_BULLET_ORIGINAL_ANGLES = "_rbs_bullet_original_angles"
+_ANGLE_FIELDS = tuple(f"spring_{kind}_ang_{axis}" for kind in ("stiffness", "damping") for axis in "xyz")
+
+
+def _original_joint_angles(joint):
+    """Undo only our calibration, keeping edits made in native Blender panels."""
+    con = joint.rigid_body_constraint
+    current = [getattr(con, attr) for attr in _ANGLE_FIELDS]
+    saved = joint.get(_BULLET_ORIGINAL_ANGLES)
+    if saved is None or len(saved) != len(current):
+        return current
+    return [base if math.isclose(value, base * _BULLET_DRAPE_FACTOR, rel_tol=1e-5) else value
+            for base, value in zip(saved, current)]
+
+
+def _set_bullet_drape(joint, enabled):
+    """Apply once to unmodified add-on chain joints. Never rescale distance links."""
+    if (not joint.get("rbs_generated") or joint.get("rbs_kind") != "CONSTRAINT"
+            or not joint.is_editable or joint.animation_data is not None):
+        return
+    con = joint.rigid_body_constraint
+    if not con or con.type != "GENERIC_SPRING" or enabled == (_BULLET_ORIGINAL_ANGLES in joint):
+        return
+    values = _original_joint_angles(joint)
+    if enabled:
+        child = con.object2
+        if (not child or not child.get("rbs_generated") or child.get("rbs_kind") != "BODY"
+                or "rbs_angular_spring_scale" not in child or not any(values)):
+            return
+        scale = float(child["rbs_angular_spring_scale"])
+        # Native per-axis edits take precedence over the generated preset.
+        if not all(math.isclose(value, getattr(con, attr.replace("_ang_", "_")) * scale,
+                                rel_tol=1e-5, abs_tol=1e-7)
+                   for attr, value in zip(_ANGLE_FIELDS, values)):
+            return
+        joint[_BULLET_ORIGINAL_ANGLES] = values
+        values = [v * _BULLET_DRAPE_FACTOR for v in values]
+    else:
+        del joint[_BULLET_ORIGINAL_ANGLES]
+    for attr, value in zip(_ANGLE_FIELDS, values):
+        setattr(con, attr, value)
+
+
+def _sync_bullet_drape(scene):
+    from .gpu_cache import has_bake
+    world = getattr(scene, "rigidbody_world", None)
+    settings = getattr(scene, "rbs_settings", None)
+    if (not settings or not world or not world.collection or _rigid_body_cache_is_baked(scene)
+            or _rigid_body_cache_is_baking(scene) or has_bake(scene) or settings.frames_bake_running):
+        return
+    active = settings.solver_backend == "BULLET_CPU" and settings.bullet_natural_drape
+    for obj in world.collection.all_objects:
+        _set_bullet_drape(obj, active)
+
+
 def _set_rigid_body_animated(obj, animated):
     """Write the *Animated* checkbox, and report whether it actually changed."""
     rigid_body = getattr(obj, "rigid_body", None)
@@ -1040,7 +1105,7 @@ def _set_rigid_body_animated(obj, animated):
     return True
 
 
-def _normalize_rigid_body_animation(armature_name=None):
+def _normalize_rigid_body_animation(armature_name=None, *, objects=None):
     """Keep the *Animated* flag correct on every generated rigid body.
 
     Only body proxies are dynamic.  Every other generated object -- passive
@@ -1058,7 +1123,7 @@ def _normalize_rigid_body_animation(armature_name=None):
     bodies_released = 0
     helpers_reasserted = 0
     bookkeeping_cleared = False
-    for obj in bpy.data.objects:
+    for obj in (bpy.data.objects if objects is None else objects):
         if not obj.get("rbs_generated"):
             continue
         if armature_name and obj.get("rbs_armature") != armature_name:
@@ -1187,49 +1252,76 @@ def _collision_layer_summary(layers=None):
     return ", ".join(numbers) if numbers else str(RBS_COLLISION_BIT + 1)
 
 
-def _proxy_layer_union(armature_name=None):
-    """Union of the collision layers currently used by generated body proxies.
+def _rigid_body_layer_mask(rb):
+    if rb is None:
+        return 0
+    return sum(1 << i for i, enabled in enumerate(rb.collision_collections) if enabled and i < MAX_COLLISION_BITS)
 
-    The panel selection decides how proxies collide with *each other*; a passive
-    collider is an obstacle, so it must cover every layer the proxies occupy or it
-    would silently stop colliding with whichever proxy sits on another layer.
-    """
-    union = [False] * MAX_COLLISION_BITS
-    found = False
+
+def _proxy_layer_unions(armature_name):
+    """Collect global and per-armature body layers in one pass on file load."""
+    masks = {}
+    combined = 0
     for obj in bpy.data.objects:
         if not obj.get("rbs_generated") or obj.get("rbs_kind") != "BODY":
             continue
-        if armature_name is not None and obj.get("rbs_armature") != armature_name:
+        owner = obj.get("rbs_armature")
+        if not owner or (armature_name is not None and owner != armature_name):
             continue
-        rb = obj.rigid_body
-        if rb is None:
-            continue
-        collections = rb.collision_collections
-        for index in range(min(len(collections), MAX_COLLISION_BITS)):
-            if collections[index]:
-                union[index] = True
-                found = True
-    if not found:
-        return RBS_COLLISION_BITS
-    return tuple(union)
+        mask = _rigid_body_layer_mask(obj.rigid_body)
+        if mask:
+            masks[owner] = masks.get(owner, 0) | mask
+            combined |= mask
+
+    def layers(mask):
+        return tuple(bool(mask & (1 << i)) for i in range(MAX_COLLISION_BITS)) if mask else RBS_COLLISION_BITS
+
+    return layers(combined), {owner: layers(mask) for owner, mask in masks.items()}
+
+
+def _proxy_layer_union(armature_name=None):
+    """Union of collision layers used by the requested body proxies."""
+    return _proxy_layer_unions(armature_name)[0]
+
+
+def _has_manual_collider_layers(obj):
+    manual = obj.get("rbs_collision_layers_manual")
+    if manual is not None:
+        return bool(manual)
+    # Older automatic colliders kept the default legacy bit even when the
+    # union changed. Only Apply Layers wrote a different highest enabled bit.
+    bit = obj.get("rbs_collision_bit", RBS_COLLISION_BIT)
+    return (
+        isinstance(bit, int) and 0 <= bit < RBS_COLLISION_BIT
+        and "rbs_collision_layers" in obj
+        and bit == _rigid_body_layer_mask(obj.rigid_body).bit_length() - 1
+    )
 
 
 def _sync_collider_layers(armature_name=None):
-    """Give passive colliders every layer the body proxies use."""
-    layers = _proxy_layer_union(armature_name)
+    """Keep automatic colliders on their own armature's layers, preserving explicit choices."""
+    union, by_armature = _proxy_layer_unions(armature_name)
     updated = 0
     for obj in bpy.data.objects:
         if not obj.get("rbs_generated") or obj.get("rbs_kind") != "COLLIDER":
             continue
-        if armature_name is not None and obj.get("rbs_armature") != armature_name:
+        owner = obj.get("rbs_armature")
+        if not owner or (armature_name is not None and owner != armature_name):
             continue
         rb = obj.rigid_body
         if rb is None:
             continue
-        _set_mask(rb, layers)
-        obj["rbs_collision_layers"] = [bool(value) for value in layers]
+        if "rbs_collision_layers_manual" not in obj:
+            obj["rbs_collision_layers_manual"] = _has_manual_collider_layers(obj)
+        if obj.get("rbs_collision_layers_manual"):
+            continue
+        layers = by_armature.get(owner, RBS_COLLISION_BITS)
+        if tuple(rb.collision_collections) != layers:
+            _set_mask(rb, layers)
+        if tuple(obj.get("rbs_collision_layers", ())) != layers:
+            obj["rbs_collision_layers"] = list(layers)
         updated += 1
-    return updated, layers
+    return updated, union
 
 
 def _descendant_bone_names(armature, bone_names):
@@ -1275,6 +1367,8 @@ def _apply_layers_to_objects(objects, layers):
         _set_mask(rb, layers)
         obj["rbs_collision_bit"] = legacy_bit
         obj["rbs_collision_layers"] = [bool(value) for value in layers]
+        if obj.get("rbs_kind") == "COLLIDER":
+            obj["rbs_collision_layers_manual"] = True
         updated += 1
     return updated
 
@@ -1378,31 +1472,38 @@ def _stabilize_body_collider_overlaps(armature_name=None):
     establish a contact normal.  The body remains driven by its generated
     pose targets after this one-time initialization adjustment.
     """
-    bodies = [
-        obj for obj in bpy.data.objects
-        if obj.get("rbs_generated") and obj.get("rbs_kind") == "BODY"
-        and (armature_name is None or obj.get("rbs_armature") == armature_name)
-    ]
-    colliders = [
-        obj for obj in bpy.data.objects
-        if obj.get("rbs_generated") and obj.get("rbs_kind") == "COLLIDER"
-        and (armature_name is None or obj.get("rbs_armature") == armature_name)
-    ]
-    if not bodies or not colliders:
-        return
-    # Profiles and world positions are loop-invariant, and computing them inside
-    # the pair loop cost O(bodies x colliders) profile builds every time a chain
-    # was created, which is why creating anything got slower as the scene grew.
-    collider_data = []
-    for collider in colliders:
-        axis, half_length, radius = _proxy_collision_profile(collider)
-        collider_data.append((collider, axis, half_length, radius))
+    bodies = []
+    colliders_by_armature = {}
+    for obj in bpy.data.objects:
+        if not obj.get("rbs_generated") or obj.get("rbs_kind") not in {"BODY", "COLLIDER"}:
+            continue
+        owner = obj.get("rbs_armature")
+        bone = obj.get("rbs_bone")
+        if not owner or not bone or (armature_name is not None and owner != armature_name):
+            continue
+        mask = _rigid_body_layer_mask(obj.rigid_body)
+        if not mask:
+            continue
+        if obj.get("rbs_kind") == "BODY":
+            bodies.append((obj, owner, bone, mask))
+        else:
+            colliders_by_armature.setdefault(owner, []).append((obj, bone, mask))
+
+    # Only evaluate profiles for eligible contacts, at most once per object.
+    collider_profiles = {}
     changed = False
-    for body in bodies:
-        body_axis, body_half_length, body_radius = _proxy_collision_profile(body)
-        body_location = body.matrix_world.translation
-        for collider, collider_axis, collider_half_length, collider_radius in collider_data:
-            delta = body_location - collider.matrix_world.translation
+    for body, owner, body_bone, body_mask in bodies:
+        body_location = None
+        for collider, collider_bone, collider_mask in colliders_by_armature.get(owner, ()):
+            if body_bone == collider_bone or not (body_mask & collider_mask):
+                continue
+            if body_location is None:
+                body_axis, body_half_length, body_radius = _proxy_collision_profile(body)
+                body_location = body.matrix_world.translation
+            if collider not in collider_profiles:
+                collider_profiles[collider] = (collider.matrix_world.translation.copy(), *_proxy_collision_profile(collider))
+            collider_location, collider_axis, collider_half_length, collider_radius = collider_profiles[collider]
+            delta = body_location - collider_location
             # Cheap bound first: nothing can overlap once the centres are farther
             # apart than the sum of both bodies' axial and radial extents.
             reach = body_half_length + collider_half_length + body_radius + collider_radius
@@ -1664,6 +1765,14 @@ def _format_duration(seconds, context=None):
     return f"{hours} 小时 {minutes} 分" if zh else f"{hours}h {minutes}m"
 
 
+def _restore_bake_time(scene, frame, subframe):
+    """Blender reports negative subframes but frame_set accepts only [0, 1]."""
+    if subframe < 0.0:
+        frame -= 1
+        subframe += 1.0
+    scene.frame_set(frame, subframe=subframe)
+
+
 def _apply_bake_frame_range(settings, context=None):
     """Write the panel's cache frame range onto the scene point cache.
 
@@ -1674,7 +1783,9 @@ def _apply_bake_frame_range(settings, context=None):
     scene = getattr(context, "scene", None) if context is not None else None
     scene = scene or _current_scene()
     point_cache = _rigid_body_cache_point_cache(scene)
-    if point_cache is None or settings is None:
+    from .gpu_cache import has_bake as has_gpu_bake
+    if (point_cache is None or settings is None or settings.solver_backend == "XPBD_GPU"
+            or point_cache.is_baked or has_gpu_bake(scene)):
         return
     start = _clip_bake_iteration_value(
         getattr(settings, "bake_frame_start", None), BAKE_FRAME_MIN, BAKE_FRAME_MAX, 1
@@ -1693,15 +1804,102 @@ def _sync_bake_frame_range_from_cache(scene=None):
     scene = scene or _current_scene()
     point_cache = _rigid_body_cache_point_cache(scene)
     settings = getattr(scene, "rbs_settings", None) if scene is not None else None
-    if point_cache is None or settings is None:
+    if settings is None:
         return
-    start = int(getattr(point_cache, "frame_start", 1) or 0)
-    end = int(getattr(point_cache, "frame_end", 250) or 0)
+    from .gpu_cache import cache_info
+    from . import segments
+    gpu = cache_info(scene)
+    if gpu is not None:
+        start, end = gpu["frame_start"], gpu["frame_end"]
+    elif point_cache is not None and (point_cache.is_baked or settings.solver_backend == "BULLET_CPU"):
+        if not point_cache.is_baked and settings.get(segments.BULLET_OUTPUT):
+            # An in-memory cache may be gone after reload. Its earlier preroll
+            # start is not the requested output start.
+            _apply_bake_frame_range(settings)
+            return
+        start, end = segments.bullet_window(scene, point_cache)
+    else:
+        return
+    # A user can have already entered the next range while retaining the previous cache.
+    if (gpu or point_cache.is_baked) and (start, end) != segments.requested(settings):
+        arm = gpu.get("armature") if gpu else settings.get(segments.BULLET_OUTPUT, {}).get("arm")
+        if (start, end) in segments.written_ranges(scene, arm):
+            return
     # Assign only on change: the update callback writes back to the cache.
     if int(getattr(settings, "bake_frame_start", start)) != start:
         settings.bake_frame_start = start
     if int(getattr(settings, "bake_frame_end", end)) != end:
         settings.bake_frame_end = end
+
+
+# Bullet cannot advance over missing frames in its unbaked point cache.
+# Store the user's sync mode only for the lifetime of a live preview.
+_BULLET_PREVIEW_SYNC = {}
+
+
+def _live_bullet_chains(scene):
+    settings = getattr(scene, "rbs_settings", None)
+    world = getattr(scene, "rigidbody_world", None)
+    if (not settings or settings.solver_backend != "BULLET_CPU" or settings.gpu_preview_active
+            or settings.frames_bake_running or not world or not world.enabled or not world.collection
+            or _rigid_body_cache_is_baked(scene) or _rigid_body_cache_is_baking(scene)):
+        return False
+    from .gpu_cache import has_bake
+    if has_bake(scene):
+        return False
+    for obj in world.collection.all_objects:
+        if not obj.get("rbs_generated") or obj.get("rbs_kind") != "BODY":
+            continue
+        rb = obj.rigid_body
+        arm = scene.objects.get(obj.get("rbs_armature", ""))
+        if (not rb or rb.type != "ACTIVE" or not rb.enabled or not arm or not arm.pose
+                or arm.get("rbs_physics_muted")):
+            continue
+        bone = arm.pose.bones.get(obj.get("rbs_bone", ""))
+        if bone and any(not c.mute and c.influence > 0 and c.name.startswith(f"{PREFIX}SIMULATION")
+                        and c.type in {"DAMPED_TRACK", "COPY_LOCATION"} for c in bone.constraints):
+            return True
+    return False
+
+
+@persistent
+def _rbs_playback_pre(scene, _depsgraph=None):
+    if not _on_main_thread() or scene.sync_mode == "NONE" or not _live_bullet_chains(scene):
+        return
+    _BULLET_PREVIEW_SYNC[scene.session_uid] = scene.sync_mode
+    scene.sync_mode = "NONE"
+
+
+@persistent
+def _rbs_playback_post(scene, _depsgraph=None):
+    original = _BULLET_PREVIEW_SYNC.pop(scene.session_uid, None)
+    if original and scene.sync_mode == "NONE":
+        scene.sync_mode = original
+
+
+@persistent
+def _rbs_playback_save_pre(_dummy):
+    # Do not serialize the temporary playback mode if the user saves mid-preview.
+    if _BULLET_PREVIEW_SYNC:
+        for scene in bpy.data.scenes:
+            original = _BULLET_PREVIEW_SYNC.get(scene.session_uid)
+            if original and scene.sync_mode == "NONE":
+                scene.sync_mode = original
+            elif original:
+                _BULLET_PREVIEW_SYNC.pop(scene.session_uid, None)
+
+
+@persistent
+def _rbs_playback_save_post(_dummy):
+    if _BULLET_PREVIEW_SYNC:
+        for scene in bpy.data.scenes:
+            if scene.sync_mode == _BULLET_PREVIEW_SYNC.get(scene.session_uid):
+                scene.sync_mode = "NONE"
+
+
+def _restore_bullet_playback():
+    _rbs_playback_save_pre(None)
+    _BULLET_PREVIEW_SYNC.clear()
 
 
 @persistent
@@ -1721,19 +1919,23 @@ def _rbs_load_post(_dummy):
     if scene is None:
         return
     _invalidate_ui_cache()
+    _RESET_RANGES.clear()
+    _BULLET_PREVIEW_SYNC.clear()
     try:
         from .selection_sync import reset_selection_sync_state, register_selection_sync_msgbus
         reset_selection_sync_state()
         register_selection_sync_msgbus()
     except (ImportError, AttributeError, RuntimeError):
         pass
-    # Always clear stale transient bake-to-frames UI flags saved by older builds.
+    # Repair old writes before cache sync and GPU resume can reapply the old shot.
+    from .segments import detach_missing_actions
     for scn in getattr(bpy.data, "scenes", ()):
         scn_settings = getattr(scn, "rbs_settings", None)
         if scn_settings is not None and getattr(scn_settings, "frames_bake_running", False):
             scn_settings.frames_bake_running = False
             scn_settings.frames_bake_progress = 0.0
             scn_settings.frames_bake_status = ""
+        detach_missing_actions(scn)
     _migrate_spring_parameter_scale()
     generated = any(obj.get("rbs_generated") for obj in bpy.data.objects)
     # Never create RBS collections or alter Rigid Body World solver steps in
@@ -1757,6 +1959,7 @@ def _rbs_load_post(_dummy):
     _sync_bake_frame_range_from_cache(scene)
     # Keep dynamic bodies non-kinematic on file load so baked/live runs do not freeze.
     _normalize_rigid_body_animation()
+    _sync_bullet_drape(scene)
     _configure_rigidbody_world_contact()
     _invalidate_ui_cache()
 
@@ -1778,7 +1981,18 @@ def _rbs_frame_change_post(scene):
         # bake thread crashed Blender inside deg_graph_detect_cycles.
         _update_follow_transforms_for_bake(scene)
         return
-    if bool(getattr(getattr(scene, "rbs_settings", None), "gpu_preview_active", False)):
+    settings = getattr(scene, "rbs_settings", None)
+    if settings and not _SUSPEND_FOLLOW_DEPTH and not settings.frames_bake_running:
+        from .segments import apply_empty_tails
+        apply_empty_tails(scene)
+    from .gpu_cache import is_playing
+    if is_playing(scene):
+        return
+    if (_RESET_RANGES and not _SUSPEND_FOLLOW_DEPTH and not _rigid_body_cache_is_baked(scene)
+            and not getattr(settings, "frames_bake_running", False)):
+        from .chain import _apply_reset_range
+        _apply_reset_range(scene)
+    if getattr(settings, "gpu_preview_active", False):
         return
     if _rigid_body_cache_is_baked(scene):
         # A baked cache already contains body transforms and kinematic state.
@@ -2341,7 +2555,8 @@ def _rbs_depsgraph_update_post(scene, _depsgraph):
     # anchor writes during preview prevents recursive depsgraph invalidation.
     if _rigid_body_cache_is_baked(scene):
         return
-    if bool(getattr(getattr(scene, "rbs_settings", None), "gpu_preview_active", False)):
+    from .gpu_cache import is_playing
+    if is_playing(scene) or bool(getattr(getattr(scene, "rbs_settings", None), "gpu_preview_active", False)):
         return
     _update_dynamic_root_anchors()
     _sync_pending_initial_follow()
@@ -3215,49 +3430,10 @@ def _remove_generated(armature_name=None, object_kinds=None, constraint_prefixes
                 bpy.data.collections.remove(coll)
 
 
-def _bone_is_selected(bone):
-    """Read armature-bone selection across Blender 4.x and 5.x APIs."""
-    value = getattr(bone, "select", None)
-    if value is not None:
-        return bool(value)
-    getter = getattr(bone, "select_get", None)
-    return bool(getter()) if callable(getter) else False
-
-
-def _set_bone_selected(bone, selected):
-    """Set armature-bone selection without relying on removed Bone.select."""
-    setter = getattr(bone, "select_set", None)
-    if callable(setter):
-        setter(bool(selected))
-        return
-    try:
-        bone.select = bool(selected)
-    except AttributeError:
-        pass
-
-
 def _selected_bone_names_in_armature(armature):
-    """Return bone names selected on the armature itself.
-
-    Blender 5.x stores bone selection on the pose bone and removed
-    ``Bone.select``, so the pose bones have to be read first.  Reading them also
-    works while the object is *not* in Pose mode, where
-    ``context.selected_pose_bones`` is always empty -- that is the state the
-    sidebar's targeted-delete buttons are used in.
-    """
-    names = []
+    """PoseBone.select remains readable outside Pose Mode in Blender 5.2."""
     pose = getattr(armature, "pose", None)
-    if pose is not None:
-        names.extend(
-            pose_bone.name for pose_bone in pose.bones if _bone_is_selected(pose_bone)
-        )
-    if names:
-        return names
-    # Blender 4.x also exposed the flag on the armature's data bones.
-    data = getattr(armature, "data", None)
-    if data is not None:
-        names.extend(bone.name for bone in data.bones if _bone_is_selected(bone))
-    return names
+    return [bone.name for bone in pose.bones if bone.select] if pose else []
 
 
 def _current_selected_bone_name(context, armature):
@@ -3278,7 +3454,7 @@ def _current_selected_bone_name(context, armature):
     active_name = getattr(active, "name", None)
     if active_name:
         active_pose = armature.pose.bones.get(active_name)
-        if active_pose is not None and _bone_is_selected(active_pose):
+        if active_pose is not None and active_pose.select:
             return active_name
     return selected_names[0] if len(selected_names) == 1 else None
 
@@ -3288,8 +3464,7 @@ def _selected_bone_names(context, armature):
 
     Pose-bone selection must be read before an operator changes mode.  The
     armature fallback keeps the targeted delete usable when the panel is drawn
-    outside Pose mode, while the active-bone helper remains the final
-    compatibility fallback for older Blender contexts.
+    outside Pose mode when context.selected_pose_bones is empty.
     """
     if context.object is not armature:
         return []

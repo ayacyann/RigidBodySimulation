@@ -1,4 +1,4 @@
-"""Headless Blender 4.2 / 5.2 end-to-end verification suite for RigidBodySimulation v1.2.0.
+"""Headless Blender 5.2 end-to-end verification suite for RigidBodySimulation.
 
 Run via:
   blender --background --factory-startup --python tests/test_blender_e2e.py -- --addon-dir <repo_dir>
@@ -37,21 +37,7 @@ def _select_pose_bones(arm, names, active_name):
         bpy.ops.object.mode_set(mode="POSE")
     name_set = set(names)
     for pb in arm.pose.bones:
-        selected = pb.name in name_set
-        setter = getattr(pb, "select_set", None)
-        if callable(setter):
-            setter(selected)
-        else:
-            try:
-                pb.select = selected
-            except AttributeError:
-                pass
-        data_bone = arm.data.bones.get(pb.name)
-        if data_bone is not None:
-            try:
-                data_bone.select = selected
-            except AttributeError:
-                pass
+        pb.select = pb.name in name_set
     arm.data.bones.active = arm.data.bones.get(active_name)
     bpy.context.view_layer.update()
 
@@ -111,8 +97,8 @@ def run_all_tests(addon_mod):
         # Double register must be idempotent
         addon_mod.register()
         assert hasattr(bpy.types.Scene, "rbs_settings"), "rbs_settings missing after register"
-        assert addon_mod.bl_info["version"] == (2, 0, 0), f"Unexpected version: {addon_mod.bl_info}"
-        assert addon_mod.bl_info["blender"] == (4, 2, 0), f"bl_info shadowed by core.py: {addon_mod.bl_info}"
+        assert addon_mod.bl_info["version"] == (2, 0, 7), f"Unexpected version: {addon_mod.bl_info}"
+        assert addon_mod.bl_info["blender"] == (5, 2, 0), f"bl_info shadowed by core.py: {addon_mod.bl_info}"
         domain = reg._translation_domain()
         assert domain != "bl_ext", f"Translation domain collided with bl_ext: {domain}"
         # Simulate extension package path
@@ -295,6 +281,13 @@ def run_all_tests(addon_mod):
         assert "FINISHED" in bpy.ops.rbs.build_chain()
         obj_names_before = sorted(o.name for o in bpy.data.objects)
 
+        # Changing the selection reloads the existing chain into the panel.
+        # Select first so the reload cannot overwrite the edits under test.
+        _select_pose_bones(arm, [chain[1]], chain[1])
+        assert settings.chain_preset == "CURRENT_SELECTION"
+        assert math.isclose(settings.mass, 1.2, rel_tol=1e-4)
+        assert math.isclose(settings.max_swing_angle, math.radians(50.0), abs_tol=1e-4)
+
         # Mutate panel and apply in place
         settings.mass = 2.4
         settings.chain_radius = 0.03
@@ -302,12 +295,13 @@ def run_all_tests(addon_mod):
         settings.max_twist_angle = math.radians(10.0)
         settings.use_pose_angle_clamp = True
         settings.angular_spring_scale = 0.5
-        _select_pose_bones(arm, [chain[1]], chain[1])
         assert "FINISHED" in bpy.ops.rbs.apply_chain_settings()
         assert sorted(o.name for o in bpy.data.objects) == obj_names_before, "apply_chain_settings recreated objects!"
         bodies = [o for o in bpy.data.objects if o.get("rbs_kind") == "BODY"]
+        assert len(bodies) == len(chain) - 1
         assert all(math.isclose(b.rigid_body.mass, 2.4, rel_tol=1e-4) for b in bodies)
         joints = [o for o in bpy.data.objects if o.get("rbs_kind") == "CONSTRAINT"]
+        assert len(joints) == len(bodies)
         assert all(math.isclose(j.rigid_body_constraint.limit_ang_x_upper, math.radians(25.0), abs_tol=1e-4) for j in joints)
         assert arm.pose.bones[chain[1]].constraints.get(core.SIMULATION_LIMIT_ROTATION_NAME) is not None
 
@@ -342,6 +336,10 @@ def run_all_tests(addon_mod):
         settings.bake_frame_end = 8
         assert "FINISHED" in bpy.ops.rbs.estimate_bake()
         assert cloth_cache.is_baked, "rbs.estimate_bake wiped Cloth point cache!"
+        rb_cache = bpy.context.scene.rigidbody_world.point_cache
+        assert not rb_cache.is_baked
+        assert (rb_cache.frame_start, rb_cache.frame_end) == (1, 8)
+        assert (settings.bake_frame_start, settings.bake_frame_end) == (1, 8)
         assert "帧/秒" not in settings.bake_estimate_text, f"Duplicate fps in text: {settings.bake_estimate_text}"
         assert settings.bake_estimate_signature != ""
 
@@ -376,12 +374,12 @@ def run_all_tests(addon_mod):
         _select_pose_bones(arm, chain, chain[0])
         assert "FINISHED" in bpy.ops.rbs.build_chain()
 
-        # Test negative preroll sync
+        # Sync the output range. Only the Bullet point cache includes preroll.
         bpy.context.scene.frame_start = 1
         bpy.context.scene.frame_end = 12
         settings.bake_preroll_frames = 6
         assert "FINISHED" in bpy.ops.rbs.sync_scene_frame_range()
-        assert settings.bake_frame_start == -5 and settings.bake_frame_end == 12
+        assert settings.bake_frame_start == 1 and settings.bake_frame_end == 12
 
         # Bake only [5, 12] so keys at -10, 1, and 20 must survive
         settings.bake_frame_start = 5
@@ -389,6 +387,11 @@ def run_all_tests(addon_mod):
         settings.frames_bake_rotation_only = False
         settings.frames_bake_step = 1
         settings.frames_bake_scope = "ACTIVE_ARMATURE"
+        bpy.context.scene.frame_set(3)
+        assert "CANCELLED" in bpy.ops.rbs.bake_to_frames(), "Key writing requires a bake"
+        assert "FINISHED" in bpy.ops.rbs.bake_cache()
+        assert bpy.context.scene.rigidbody_world.point_cache.is_baked
+        assert bpy.context.scene.rigidbody_world.point_cache.frame_start == -1
         bpy.context.scene.frame_set(3)
         res = bpy.ops.rbs.bake_to_frames()
         assert "FINISHED" in res, res
@@ -429,9 +432,10 @@ def run_all_tests(addon_mod):
         res_dup = bpy.ops.rbs.bake_to_frames()
         assert "CANCELLED" in res_dup, "Duplicate bake_to_frames should be blocked while constraints muted!"
 
-        # Delete frames bake restores LIMIT_ROTATION & keeps outside keys (-10, 1, 20) + scale
-        assert "FINISHED" in bpy.ops.rbs.delete_frames_bake()
-        assert not lim.mute, "LIMIT_ROTATION not unmuted after delete_frames_bake"
+        # Chain-only deletion restores LIMIT_ROTATION and keeps base animation
+        # outside the baked interval, without touching unrelated channels.
+        assert "FINISHED" in bpy.ops.rbs.delete_rigid_chain_frames()
+        assert not lim.mute, "LIMIT_ROTATION not unmuted after delete_rigid_chain_frames"
         curves_after = {
             (fc.data_path, fc.array_index): fc
             for _col, fc in frames_mod._frames_curve_collections(arm)
@@ -440,6 +444,15 @@ def run_all_tests(addon_mod):
         root_rx_after = curves_after[(frames_mod._bone_data_path(chain[0], "rotation_euler"), 0)]
         pts_after = {round(kp.co.x): kp.co.y for kp in root_rx_after.keyframe_points}
         assert -10 in pts_after and 1 in pts_after and 20 in pts_after and 8 not in pts_after, pts_after
+
+        # Chain deletion also releases this rig's cache, so reset is immediately available.
+        assert not bpy.context.scene.rigidbody_world.point_cache.is_baked
+        assert "FINISHED" in bpy.ops.rbs.reset_body_positions()
+        assert "FINISHED" in bpy.ops.rbs.bake_cache()
+        # The regular delete operator remains available for a subsequent bake.
+        assert "FINISHED" in bpy.ops.rbs.bake_to_frames()
+        assert "FINISHED" in bpy.ops.rbs.delete_frames_bake()
+        assert not lim.mute
 
         # Rotation-only + new_action round-trip
         orig_action = arm.animation_data.action
@@ -451,6 +464,7 @@ def run_all_tests(addon_mod):
         assert frames_mod._bone_data_path(chain[1], "location") not in rot_only_paths
         assert "FINISHED" in bpy.ops.rbs.delete_frames_bake()
         assert arm.animation_data.action == orig_action
+        assert "FINISHED" in bpy.ops.rbs.delete_bake()
 
     @test("9. orphan mesh zero leak across 5 build/delete cycles (chain + colliders + IK)")
     def _t9():
@@ -483,11 +497,17 @@ def run_all_tests(addon_mod):
         assert "FINISHED" in bpy.ops.rbs.toggle_physics_mute()
         assert arm.get("rbs_physics_muted") is True
         assert arm.pose.bones[chain[1]].constraints["RBS_SIMULATION_ROTATION"].mute is True
-        # Bake to frames should block when manually muted
+        # Do not start a simulation when its drivers are manually muted.
         settings.bake_frame_start = 1
         settings.bake_frame_end = 3
+        assert "CANCELLED" in bpy.ops.rbs.bake_cache()
+        assert not bpy.context.scene.rigidbody_world.point_cache.is_baked
+        assert "FINISHED" in bpy.ops.rbs.toggle_physics_mute()
+        assert "FINISHED" in bpy.ops.rbs.bake_cache()
+        # Muting after a valid bake must also block keyframe writes.
+        assert "FINISHED" in bpy.ops.rbs.toggle_physics_mute()
         assert "CANCELLED" in bpy.ops.rbs.bake_to_frames()
-        # Unmute physics
+        assert "FINISHED" in bpy.ops.rbs.delete_bake()
         assert "FINISHED" in bpy.ops.rbs.toggle_physics_mute()
         assert arm.get("rbs_physics_muted") is False
         assert arm.pose.bones[chain[1]].constraints["RBS_SIMULATION_ROTATION"].mute is False

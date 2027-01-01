@@ -6,7 +6,9 @@ import ast
 import math
 import sys
 import tempfile
+import tomllib
 import unittest
+import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -62,7 +64,6 @@ class StaticInvariantTests(unittest.TestCase):
             "rbs.export_chain_presets",
             "rbs.import_chain_presets",
             "rbs.sync_scene_frame_range",
-            "rbs.bake_cache_and_frames",
             "rbs.validate_unity_bridge",
             "rbs.export_unity_bridge",
             "rbs.export_unity_physics_only",
@@ -71,7 +72,6 @@ class StaticInvariantTests(unittest.TestCase):
             "rbs.unity_livelink_push_patch",
             "rbs.gpu_toggle_preview",
             "rbs.gpu_reset_state",
-            "rbs.gpu_bake_to_frames",
             "rbs.add_distance_limit",
             "rbs.remove_distance_limit_selected",
             "rbs.remove_distance_limit",
@@ -79,6 +79,74 @@ class StaticInvariantTests(unittest.TestCase):
             "rbs.select_distance_limit_bones",
         ):
             self.assertIn(op, panel_src, f"Operator {op} missing from panel.py")
+
+    def test_bake_panel_uses_shared_operator_entries(self) -> None:
+        panel_src = (MODULES_DIR / "panel.py").read_text(encoding="utf-8")
+        for operator in (
+            "bake_cache", "delete_bake", "estimate_bake", "bake_to_frames",
+            "delete_frames_bake", "delete_rigid_chain_frames", "delete_segment_chain_frames",
+            "cleanup_chain_location_keys", "bake_cache_and_frames",
+        ):
+            self.assertEqual(panel_src.count(f'"rbs.{operator}"'), 1)
+        for entry in ("rbs.gpu_bake_to_frames", "show_bullet_cache_in_gpu", "GPU 极速烘焙关键帧", "Bullet 缓存烘焙（备用）"):
+            self.assertNotIn(entry, panel_src)
+        for prop in ("frames_bake_scope", "frames_delete_scope", "frames_bake_step", "frames_bake_rotation_only", "frames_bake_new_action"):
+            self.assertEqual(panel_src.count(f'"{prop}"'), 1)
+
+        core_src = (MODULES_DIR / "core.py").read_text(encoding="utf-8")
+        self.assertIn('("ALL_CHAINS",', core_src)
+        self.assertNotIn('("ALL_ARMATURES",', core_src)
+
+        frames_src = (MODULES_DIR / "frames.py").read_text(encoding="utf-8")
+        registration_src = (MODULES_DIR / "registration.py").read_text(encoding="utf-8")
+        self.assertIn('bl_idname = "rbs.delete_rigid_chain_frames"', frames_src)
+        self.assertIn("AYARBS_OT_delete_rigid_chain_frames", registration_src)
+
+    def test_shared_bake_panel_uses_the_cached_source_after_switches(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        tree = ast.parse((MODULES_DIR / "panel.py").read_text(encoding="utf-8"))
+        helpers = {"_draw_cache_box", "_draw_keyframe_bake_box"}
+        tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in helpers]
+        namespace = {"_ui_text": lambda context, zh, en: zh}
+        exec(compile(tree, "panel.py", "exec"), namespace)
+        settings = SimpleNamespace(
+            frames_bake_running=False, bake_frame_seconds=0.0,
+            show_frames_bake_options=False, frames_bake_status="",
+        )
+        context = SimpleNamespace(scene=SimpleNamespace(rigidbody_world=object()))
+        for solver in ("BULLET_CPU", "XPBD_GPU"):
+            settings.solver_backend = solver
+            for source, label in (("BULLET_CPU", "Bullet"), ("XPBD_GPU", "XPBD")):
+                data = dict(backend=source, playing=True, on_target=True, armature=None)
+                for cache, matches, has_keys, expected in (
+                    (None, False, False, False),
+                    (data, False, False, False),
+                    (dict(data, on_target=False), True, False, False),
+                    (dict(data, playing=False), True, False, False),
+                    (data, True, True, False),
+                    (data, True, False, True),
+                ):
+                    with self.subTest(solver=solver, cache=cache, matches=matches, has_keys=has_keys):
+                        parent = Mock()
+                        namespace["_draw_cache_box"](parent, context, settings, cache, has_keys, False)
+                        status = parent.box.return_value.label.call_args_list
+                        self.assertEqual(len(status), 1)
+                        if cache:
+                            self.assertIn(label, status[0].kwargs["text"])
+                        layout = Mock()
+                        actions, chain_delete = Mock(), Mock()
+                        layout.box.return_value.row.side_effect = (actions, chain_delete, Mock(), Mock())
+                        write, delete = Mock(), Mock()
+                        actions.row.side_effect = (write, delete)
+                        namespace["_draw_keyframe_bake_box"](layout, context, settings, False, cache, has_keys, matches, True)
+                        self.assertIs(write.enabled, expected)
+                        self.assertIs(delete.enabled, has_keys)
+                        self.assertEqual(delete.operator.call_args.args[0], "rbs.delete_frames_bake")
+                        self.assertTrue(chain_delete.enabled)
+                        self.assertEqual(chain_delete.operator.call_args.args[0], "rbs.delete_rigid_chain_frames")
+                        self.assertIn("恢复物理", chain_delete.operator.call_args.kwargs["text"])
 
     def test_transient_properties_have_skip_save(self) -> None:
         src = (MODULES_DIR / "properties.py").read_text(encoding="utf-8")
@@ -154,24 +222,36 @@ class PureMathHelperTests(unittest.TestCase):
             self.assertGreaterEqual(factor, 0.5)
             self.assertLessEqual(factor, 2.0)
 
-    def test_build_release_generates_and_verifies_four_archives(self) -> None:
-        manifest_text = (REPO_ROOT / "blender_manifest.toml").read_text(encoding="utf-8")
-        expected_version, _ = build_release._manifest_values(manifest_text)
-        self.assertEqual(expected_version, "2.0.0")
+    def test_build_release_verifies_one_blender_52_extension(self):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
-            archives = build_release.build(["4.2", "5.2"], out_dir, verify=True)
-            self.assertEqual(len(archives), 4)
-            names = {p.name for p in archives}
-            self.assertEqual(
-                names,
-                {
-                    f"RigidBodySimulation-{expected_version}-Blender4.2-addon.zip",
-                    f"RigidBodySimulation-{expected_version}-Blender4.2-extension.zip",
-                    f"RigidBodySimulation-{expected_version}-Blender5.2-addon.zip",
-                    f"RigidBodySimulation-{expected_version}-Blender5.2-extension.zip",
-                },
-            )
+            self.assertEqual(build_release.main(["--out-dir", str(out_dir), "--verify"]), 0)
+            expected = out_dir / "RigidBodySimulation-2.0.7-Blender5.2-extension.zip"
+            self.assertEqual(list(out_dir.glob("*.zip")), [expected])
+            with zipfile.ZipFile(expected) as z:
+                manifest = tomllib.loads(z.read("blender_manifest.toml").decode("utf-8"))
+                self.assertEqual(manifest["version"], "2.0.7")
+                self.assertEqual(manifest["blender_version_min"], "5.2.0")
+                self.assertEqual(manifest["blender_version_max"], "5.3.0")
+                for module in ("bake", "frames", "gpu_cache", "gpu_solver", "panel", "segments"):
+                    self.assertIn(f"modules/{module}.py", z.namelist())
+                self.assertIn("__init__.py", z.namelist())
+                self.assertFalse(any(n.startswith(("images/", "tests/", "dist/")) for n in z.namelist()))
+            first_build = expected.read_bytes()
+            build_release.build(["5.2"], out_dir, verify=True)
+            self.assertEqual(first_build, expected.read_bytes())
+
+    def test_reject_other_blender_versions_and_nested_manifests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for targets in (["4.2"], ["5.3"], ["5.2", "4.2"]):
+                with self.assertRaisesRegex(ValueError, "Only Blender 5.2"):
+                    build_release.build(targets, Path(tmp))
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            extension, = build_release.build(["5.2"], Path(tmp))
+            with zipfile.ZipFile(extension, "a") as z:
+                z.write(REPO_ROOT / "blender_manifest.toml", "RigidBodySimulation/blender_manifest.toml")
+            with self.assertRaisesRegex(ValueError, "Archive entries"):
+                build_release.verify_archive(extension)
 
 
 class UnityBridgePureHelperTests(unittest.TestCase):
@@ -263,7 +343,7 @@ class UnityBridgePureHelperTests(unittest.TestCase):
         bad = {
             "skeleton": {"bones": [{"name": "A"}, {"name": "A"}]},
             "bodies": [{"id": 0, "name": "B0", "motionType": "DYNAMIC", "mass": 0.0001, "chainIndex": 0,
-                        "collisionCollideMask": 1, "initialPosWorld": [0, 0, 0], "shape": {"radius": 0.1}}],
+                        "collisionLayerMask": 1, "collisionCollideMask": 1, "initialPosWorld": [0, 0, 0], "shape": {"radius": 0.1}}],
             "colliders": [{"id": 0, "name": "C0", "boneIndex": 99, "followMode": "BONE",
                            "collisionLayerMask": 1, "initialPosWorld": [0, 0, 0.05], "shape": {"radius": 0.1}}],
             "joints": [{"id": 0, "name": "J0", "bodyAId": 0, "bodyBId": 99}],
@@ -342,6 +422,27 @@ class UnityLiveLinkPureTests(unittest.TestCase):
         topo_payload = {**base_payload, "bodies": [base_payload["bodies"][0], {**base_payload["bodies"][0], "id": 1, "name": "Body1"}]}
         s3 = ll.extract_param_snapshot(topo_payload)
         self.assertEqual(ll.diff_param_snapshots(s1, s3)[0], "FULL_SYNC")
+
+        ignored = dict(topo_payload, collisionIgnorePairs=[{"a": 0, "b": 1}])
+        self.assertEqual(ll.diff_param_snapshots(s3, ll.extract_param_snapshot(ignored))[0], "FULL_SYNC")
+        first = dict(topo_payload["bodies"][0], collisionLayerMask=2, collisionCollideMask=2)
+        changed = dict(topo_payload, chains=[dict(base_payload["chains"][0], collisionMask=2)],
+                       bodies=[first, topo_payload["bodies"][1]])
+        kind, patch = ll.diff_param_snapshots(s3, ll.extract_param_snapshot(changed))
+        self.assertEqual(kind, "PATCH_PARAMS")
+        self.assertEqual([b["collisionLayerMask"] for b in patch["bodyPatches"]], [2, 524288])
+
+    def test_distance_changes_force_full_sync(self):
+        def snapshot(**changes):
+            limit = dict(bodyAId=0, bodyBId=1, maxDistance=0.2, tailMaxDistance=0.24)
+            limit.update(changes)
+            return self.ll.extract_param_snapshot({"auxiliaryConstraints": {"distanceLimits": [limit]}})
+
+        before = snapshot()
+        for after in (snapshot(minDistance=0.1), snapshot(tailMaxDistance=0.28),
+                      snapshot(tailMinDistance=0.03), snapshot(tailAnchorB=[0, 0, 0.14]),
+                      snapshot(compliance=0.00001)):
+            self.assertEqual(self.ll.diff_param_snapshots(before, after)[0], "FULL_SYNC")
 
     def test_dirty_tracker_four_strategies_and_anti_echo(self) -> None:
         ll = self.ll
@@ -876,14 +977,14 @@ class DistanceLimitPureTests(unittest.TestCase):
             "worldSettings": {"gravity": [0.0, 0.0, -9.81]},
             "bodies": [
                 {
-                    "id": 0, "motionType": "DYNAMIC", "mass": 0.5,
+                    "id": 0, "kind": "BODY", "chainIndex": 0, "boneIndex": 0, "motionType": "DYNAMIC", "mass": 0.5,
                     "shape": {"type": "BOX", "halfExtents": [0.015, 0.05, 0.015], "radius": 0.015, "margin": 0.0},
                     "initialPosWorld": [0.0, 0.0, 1.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
                     "linearDamping": 0.2, "angularDamping": 0.2,
                     "collisionLayerMask": 1, "collisionCollideMask": 1,
                 },
                 {
-                    "id": 1, "motionType": "DYNAMIC", "mass": 0.5,
+                    "id": 1, "kind": "BODY", "chainIndex": 1, "boneIndex": 1, "motionType": "DYNAMIC", "mass": 0.5,
                     "shape": {"type": "BOX", "halfExtents": [0.015, 0.05, 0.015], "radius": 0.015, "margin": 0.0},
                     "initialPosWorld": [0.08, 0.0, 1.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
                     "linearDamping": 0.2, "angularDamping": 0.2,
@@ -892,7 +993,7 @@ class DistanceLimitPureTests(unittest.TestCase):
             ],
             "colliders": [
                 {
-                    "id": 0, "boneIndex": -1, "followMode": "WORLD_STATIC",
+                    "id": 0, "kind": "COLLIDER", "boneIndex": 2, "followMode": "BONE",
                     "shape": {"type": "SPHERE", "radius": 0.04, "margin": 0.0},
                     "friction": 0.2, "restitution": 0.0, "collisionLayerMask": 1,
                     "initialPosWorld": [-0.045, 0.0, 1.0], "initialRotWorld": [1.0, 0.0, 0.0, 0.0],
@@ -974,6 +1075,7 @@ class DistanceLimitPureTests(unittest.TestCase):
             s_hit.step(1.0 / 60.0, substeps=10, joint_damping=False)
         pos_h, _ = s_hit.read_poses()
         self.assertGreater(float(pos_h[1, 0] - pos_h[0, 0]), 0.038)
+        self.assertLess(float(pos_h[1, 0] - pos_h[0, 0]), 0.041)
         self.assertAlmostEqual(float(pos_h[0, 0] + pos_h[1, 0]), 0.03, places=4)
 
         # 2. Disjoint layers (19 vs 20) -> zero collision, stay at 0.03m
@@ -991,6 +1093,51 @@ class DistanceLimitPureTests(unittest.TestCase):
         # 4. Linked by distance limit -> ignored
         p_dist = gs.build_problem_from_rbsb(_make_pair_payload(20, 20, 0, 1, add_dist_limit=True))
         self.assertFalse(p_dist.has_body_collisions)
+
+        for key, pair in (("collisionIgnorePairs", {"a": 1, "b": 0}), ("ignorePairs", [0, 1])):
+            payload = _make_pair_payload(20, 20)
+            payload[key] = [pair]
+            problem = gs.build_problem_from_rbsb(payload)
+            self.assertFalse(problem.has_body_collisions)
+            self.assertEqual(gs.NumpyXpbdSolver(problem).ignore_sets, [{1}, {0}])
+
+        # Mutually subscribed, but no common layer.
+        payload = _make_pair_payload(20, 19)
+        for body in payload["bodies"]:
+            body["collisionCollideMask"] = 0xFFFFF
+        self.assertFalse(gs.build_problem_from_rbsb(payload).has_body_collisions)
+        payload["bodies"][1]["collisionLayerMask"] |= 1 << 19
+        self.assertTrue(gs.build_problem_from_rbsb(payload).has_body_collisions)
+        for invalid in ({"kind": "VANILLA_DYNAMIC"}, {"kind": "ANCHOR"}, {"chainIndex": -1},
+                        {"chainIndex": 2}, {"boneIndex": -1}, {"boneIndex": 2}, {"boneIndex": 0}):
+            p = _make_pair_payload(20, 20)
+            p["skeleton"] = {"bones": [{}, {}]}
+            p["chains"] = [{}, {}]
+            p["bodies"][0]["boneIndex"] = 0
+            p["bodies"][1].update({"boneIndex": 1, **invalid})
+            self.assertFalse(gs.build_problem_from_rbsb(p).has_body_collisions, invalid)
+
+    def test_chain_only_contacts_explicit_other_bone_proxies(self):
+        gs = self.gs
+        body = dict(kind="BODY", chainIndex=0, motionType="DYNAMIC", boneIndex=0,
+                    collisionLayerMask=1, collisionCollideMask=3, shape={"type": "SPHERE", "radius": .02})
+        proxy = dict(kind="COLLIDER", boneIndex=1, followMode="BONE", collisionLayerMask=1,
+                     initialPosWorld=[.03, 0, 0], shape={"type": "SPHERE", "radius": .02})
+        payload = dict(bodies=[body], skeleton={"bones": [{}, {}]}, worldSettings={"gravity": [0, 0, 0]})
+
+        def solve(**changes):
+            p = gs.build_problem_from_rbsb(dict(payload, colliders=[{**proxy, **changes}]))
+            s = gs.NumpyXpbdSolver(p)
+            s.step(1 / 60, substeps=1, body_collisions=False)
+            return float(s.read_poses()[0][0, 0])
+
+        self.assertLess(solve(), -.001)
+        self.assertLess(solve(kind=None, name="RBS_COLLIDER_Rig_Head"), -.001)
+        for changes in ({"kind": "VANILLA_PASSIVE", "name": "RBS_COLLIDER_fake"}, {"kind": None},
+                        {"boneIndex": -1}, {"boneIndex": 0}, {"boneIndex": 2},
+                        {"followMode": "WORLD_STATIC"}, {"collisionLayerMask": 2}):
+            self.assertEqual(solve(**changes), 0, changes)
+        self.assertEqual(gs.build_problem_from_rbsb({"colliders": [proxy]}).collider_count, 1)
 
 
 class SelectionSyncPureTests(unittest.TestCase):
